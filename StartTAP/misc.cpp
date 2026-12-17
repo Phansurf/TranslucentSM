@@ -1,283 +1,265 @@
 #include "misc.h"
+#include "Helpers.h"
+#include "Highlights.h"
+#include "VisualTreeWatcher.h"
+#include "Log.h"
+#include <cmath>
+#include <memory>
 
-HRESULT AddSettingsPanel(Grid rootGrid)
+namespace
 {
-	dwOpacity = GetVal(L"TintOpacity");
-	dwLuminosity = GetVal(L"TintLuminosityOpacity");
-	dwHide = GetVal(L"HideSearch");
-	dwBorder = GetVal(L"HideBorder");
-	dwRec = GetVal(L"HideRecommended");
+	using namespace tsm;
+	constexpr wchar_t ButtonName[] = L"TranslucentSMSettingsButton";
 
-	static Border acrylicBorder = FindDescendantByName(rootGrid, L"AcrylicBorder").as<Border>();
-
-	Button bt;
-	auto f = FontIcon();
-	f.FontSize(16);
-	bt.BorderThickness(Thickness{ 0 });
-	bt.Background(SolidColorBrush(Colors::Transparent()));
-	auto stackPanel = StackPanel();
-
-	TextBlock tbx;
-	tbx.FontFamily(Windows::UI::Xaml::Media::FontFamily(L"Segoe UI Variable"));
-	tbx.FontSize(13.0);
-	winrt::hstring hs = L"TintOpacity";
-	tbx.Text(hs);
-	stackPanel.Children().Append(tbx);
-
-	Slider slider;
-	slider.Width(140);
-	slider.Value(dwOpacity);
-	stackPanel.Children().Append(slider);
-
-	TextBlock tbx1;
-	tbx1.FontFamily(Windows::UI::Xaml::Media::FontFamily(L"Segoe UI Variable"));
-	tbx1.FontSize(13.0);
-	winrt::hstring hs1 = L"TintLuminosityOpacity";
-	tbx1.Text(hs1);
-	stackPanel.Children().Append(tbx1);
-
-	Slider slider2;
-	slider2.Width(140);
-	slider2.Value(dwLuminosity);
-	stackPanel.Children().Append(slider2);
-
-	static HKEY subKey = nullptr;
-	DWORD dwSize = sizeof(DWORD), dwInstalled = 0;
-	RegCreateKeyEx(HKEY_CURRENT_USER, L"SOFTWARE\\TranslucentSM", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &subKey, NULL);
-
-	slider.ValueChanged([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-		double sliderValue = sender.as<Slider>().Value();
-		acrylicBorder.Background().as<AcrylicBrush>().TintOpacity(double(sliderValue) / 100);
-
-		SetVal(subKey, L"TintOpacity", sliderValue);
-		});
-
-	slider2.ValueChanged([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-		double sliderValue = sender.as<Slider>().Value();
-		acrylicBorder.Background().as<AcrylicBrush>().TintLuminosityOpacity(double(sliderValue) / 100);
-
-		SetVal(subKey, L"TintLuminosityOpacity", sliderValue);
-		});
-
-
-	auto srchBoxElm = FindDescendantByName(rootGrid, L"StartMenuSearchBox");
-	if (srchBoxElm != nullptr)
+	// Capture the original layout per Start tree, including Auto (NaN) heights.
+	// The controls own the event handlers, so keep only weak references back.
+	struct Section
 	{
-		static auto srchBox = srchBoxElm.as<Control>();
+		weak_ref<FrameworkElement> element;
+		Visibility original = Visibility::Visible;
+		double height = 0;
+		int64_t token = 0;
 
-		auto root = VisualTreeHelper::GetParent(srchBox).as<FrameworkElement>();
-
-		auto checkBox = CheckBox();
-		checkBox.Content(box_value(L"Hide search box"));
-		stackPanel.Children().Append(checkBox);
-		if (dwHide == 1)
+		explicit Section(FrameworkElement const& item)
 		{
-			checkBox.IsChecked(true);
-			pad = srchBox.ActualHeight() + srchBox.Padding().Bottom + srchBox.Padding().Top + 55;
-		}
-		// events
-		checkBox.Checked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-			SetVal(subKey, L"HideSearch", 1);
-
-			srchBox.Height(0);
-			srchBox.Margin({ 0 });
-			pad = srchBox.ActualHeight() + srchBox.Padding().Bottom + srchBox.Padding().Top + 55;
-			});
-
-		checkBox.Unchecked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-			SetVal(subKey, L"HideSearch", 0);
-
-			srchBox.Height(oldSrchHeight);
-			srchBox.Margin(oldSrchMar);
-			pad = 15;
-			});
-	}
-
-	auto acrylicOverlayElm = FindDescendantByName(rootGrid, L"AcrylicOverlay");
-	if (acrylicOverlayElm != nullptr)
-	{
-		static auto acrylicOverlay = acrylicOverlayElm.as<Border>();
-
-		auto checkBox = CheckBox();
-		checkBox.Content(box_value(L"Hide white border"));
-		stackPanel.Children().Append(checkBox);
-		if (dwBorder == 1)
-			checkBox.IsChecked(true);
-
-		checkBox.Checked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-			SetVal(subKey, L"HideBorder", 1);
-			acrylicOverlay.Background().as<SolidColorBrush>().Opacity(0);
-			});
-
-		checkBox.Unchecked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&) {
-			SetVal(subKey, L"HideBorder", 0);
-			acrylicOverlay.Background().as<SolidColorBrush>().Opacity(1);
-			});
-	}
-
-	auto topRootElm = FindDescendantByName(rootGrid, L"TopLevelRoot");
-	if (topRootElm != nullptr)
-	{
-		auto topRoot = topRootElm.as<Grid>();
-
-		auto checkBox = CheckBox();
-		checkBox.Content(box_value(L"Hide recommended"));
-		stackPanel.Children().Append(checkBox);
-		if (dwRec == 1)
-		{
-			checkBox.IsChecked(true);
-		}
-
-		static auto suggContainer = FindDescendantByName(topRoot, L"SuggestionsParentContainer").as<FrameworkElement>();
-		static auto suggBtn = FindDescendantByName(topRoot, L"ShowMoreSuggestions").as<FrameworkElement>();
-		static auto suggHeader = FindDescendantByName(topRoot, L"TopLevelSuggestionsListHeader").as<FrameworkElement>();
-
-		static auto pinList = FindDescendantByName(topRoot, L"StartMenuPinnedList").as<FrameworkElement>();
-
-		static auto pinH = pinList.Height();
-		static auto x = pinH + suggContainer.ActualHeight() + suggBtn.ActualHeight();
-
-
-		checkBox.Checked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&)
+			if (!item) return;
+			element = make_weak(item);
+			original = item.Visibility();
+			if (original == Visibility::Visible)
 			{
-				SetVal(subKey, L"HideRecommended", 1);
-
-				if (token == NULL)
-				{
-					token = pinList.RegisterPropertyChangedCallback(FrameworkElement::HeightProperty(),
-						[](DependencyObject sender, DependencyProperty property)
-						{
-							auto element = sender.try_as<FrameworkElement>();
-							element.Height(x + pad);
-						});
-				}
-				if (token_vis == NULL)
-				{
-					token_vis = suggHeader.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
-						[](DependencyObject sender, DependencyProperty property)
-						{
-							auto element = sender.try_as<FrameworkElement>();
-							element.Visibility(Visibility::Collapsed);
-						});
-				}
-				pinList.Height(x + pad);
-				suggHeader.Visibility(Visibility::Collapsed);
-				suggContainer.Visibility(Visibility::Collapsed);
-				suggBtn.Visibility(Visibility::Collapsed);
-			});
-
-		checkBox.Unchecked([](Windows::Foundation::IInspectable const& sender, RoutedEventArgs const&)
-			{
-				SetVal(subKey, L"HideRecommended", 0);
-
-				suggContainer.Visibility(Visibility::Visible);
-				suggBtn.Visibility(Visibility::Visible);
-
-				if (token != NULL)
-				{
-					pinList.UnregisterPropertyChangedCallback(FrameworkElement::HeightProperty(), token);
-					token = NULL;
-				}
-				if (token_vis != NULL)
-				{
-					suggHeader.UnregisterPropertyChangedCallback(UIElement::VisibilityProperty(), token_vis);
-					token_vis = NULL;
-				}
-				int height = pinH;
-				pinList.Height(height);
-				suggHeader.Visibility(Visibility::Visible);
-
-			});
-	}
-
-	auto nvds = FindDescendantByName(rootGrid, L"RootPanel");
-	auto nvpane = FindDescendantByName(rootGrid, L"NavigationPanePlacesListView");
-	auto rootpanel = FindDescendantByName(nvpane, L"Root");
-	// windows 11
-	if (rootpanel != nullptr)
-	{
-		auto grid = VisualTreeHelper::GetChild(rootpanel, 0).as<Grid>();
-		if (grid != nullptr)
-		{
-			ToolTipService::SetToolTip(bt, box_value(L"TranslucentSM settings"));
-
-			f.Glyph(L"\uE104");
-			f.FontFamily(Media::FontFamily(L"Segoe Fluent Icons"));
-
-			bt.Content(winrt::box_value(f));
-			bt.Margin({ -40,0,0,0 });
-			bt.Padding({ 11.2,11.2,11.2,11.2 });
-			bt.Width(38);
-			bt.BorderBrush(SolidColorBrush(Colors::Transparent()));
-			grid.Children().Append(bt);
-
-
-			Flyout flyout;
-			flyout.Content(stackPanel);
-			bt.Flyout(flyout);
+				const auto margin = item.Margin();
+				height = item.ActualHeight() + margin.Top + margin.Bottom;
+			}
 		}
-	}
-	// windows 10
-	else if (nvds != nullptr)
+
+		void Hide(bool hidden)
+		{
+			auto item = element.get();
+			if (!item) return;
+			if (hidden && !token)
+			{
+				token = item.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
+					[](DependencyObject const& sender, DependencyProperty const&) noexcept {
+						try
+						{
+							auto control = sender.as<FrameworkElement>();
+							if (control.Visibility() != Visibility::Collapsed)
+								control.Visibility(Visibility::Collapsed);
+						}
+						catch (...) { TSMLOG(L"Could not keep Start section collapsed"); }
+					});
+				item.Visibility(Visibility::Collapsed);
+			}
+			else if (!hidden && token)
+			{
+				item.UnregisterPropertyChangedCallback(UIElement::VisibilityProperty(), token);
+				token = 0;
+				item.Visibility(original);
+			}
+		}
+	};
+
+	struct Layout
 	{
-		auto nvGrid = nvds.as<Grid>();
+		Section search, suggestions, more, header;
+		weak_ref<Border> overlay;
+		Brush savedOverlay{ nullptr };
+		weak_ref<FrameworkElement> pinned;
+		double originalHeight = 0, measuredHeight = 0;
+		bool expanded = false;
 
-		// w10 start menu
-		f.Glyph(L"\uE70F");
-		f.FontFamily(Media::FontFamily(L"Segoe MDL2 Assets"));
+		explicit Layout(Grid const& root) :
+			search(FindDescendantByName(root, L"StartMenuSearchBox", L"StartDocked.SearchBoxToggleButton")),
+			suggestions(FindDescendantByName(root, L"SuggestionsParentContainer")),
+			more(FindDescendantByName(root, L"ShowMoreSuggestions")),
+			header(FindDescendantByName(root, L"TopLevelSuggestionsListHeader"))
+		{
+			if (auto border = FindDescendantByName(root, L"AcrylicOverlay").try_as<Border>())
+				overlay = make_weak(border);
+			if (auto list = FindDescendantByName(root, L"StartMenuPinnedList"))
+			{
+				pinned = make_weak(list);
+				originalHeight = list.Height();
+				measuredHeight = std::isfinite(originalHeight) ? originalHeight : list.ActualHeight();
+			}
+		}
 
-		RevealBorderBrush rv;
-		rv.TargetTheme(ApplicationTheme::Dark);
+		void Apply()
+		{
+			const bool hideSearch = Read(HideSearch) != 0;
+			const bool hideRecommended = Read(HideRecommended) != 0;
+			search.Hide(hideSearch);
+			if (auto border = overlay.get())
+			{
+				// The overlay can contain children. Hide only its paint and leave
+				// any shared theme resource untouched.
+				const bool hidden = Read(HideBorder) != 0;
+				if (hidden && !savedOverlay && border.Background())
+				{
+					savedOverlay = border.Background();
+					border.Background(SolidColorBrush(Colors::Transparent()));
+				}
+				else if (!hidden && savedOverlay)
+				{
+					border.Background(savedOverlay);
+					savedOverlay = nullptr;
+				}
+			}
+			suggestions.Hide(hideRecommended);
+			more.Hide(hideRecommended);
+			header.Hide(hideRecommended);
+			if (auto list = pinned.get())
+			{
+				const double extra = suggestions.height + more.height + header.height;
+				if (hideRecommended && measuredHeight > 0 && extra > 0)
+				{
+					list.Height(measuredHeight + extra + (hideSearch ? search.height : 0));
+					expanded = true;
+				}
+				else if (expanded)
+				{
+					list.Height(originalHeight);
+					expanded = false;
+				}
+			}
+		}
+	};
 
-		RevealBorderBrush rvb;
-		rvb.TargetTheme(ApplicationTheme::Dark);
-		rvb.Color(ColorHelper::FromArgb(128, 255, 255, 255));
-		rvb.Opacity(0.4);
-
-		// doesnt seem to work on windows 11
-		bt.Resources().Insert(winrt::box_value(L"ButtonBackgroundPointerOver"), rvb);
-		bt.Resources().Insert(winrt::box_value(L"ButtonBackgroundPressed"), rvb);
-
-		f.HorizontalAlignment(HorizontalAlignment::Left);
-		f.Margin({ 11.2,11.2,11.2,11.2 });
-
-		auto mainpanel = StackPanel();
-		mainpanel.Margin({ 0,-94,0,0 });
-		mainpanel.Height(45);
-		mainpanel.BorderThickness({ 1,1,1,1 });
-		mainpanel.BorderBrush(rv);
-		Grid::SetRow(mainpanel, 3);
-		Canvas::SetZIndex(mainpanel, 10);
-		mainpanel.Children().Append(bt);
-
-		auto textBlock = TextBlock();
-		textBlock.Text(L"TranslucentSM settings");
-		textBlock.Margin({ 5,13,0,0 });
-		textBlock.HorizontalAlignment(HorizontalAlignment::Left);
-		textBlock.FontSize(15);
-
-		auto panel = StackPanel();
-		panel.Margin({ -4,-4,0,0 });
-		panel.Children().Append(f);
-		panel.Children().Append(textBlock);
-		panel.Orientation(Orientation::Horizontal);
-		panel.Height(45);
-		panel.Width(256);
-		panel.HorizontalAlignment(HorizontalAlignment::Left);
-
-		bt.Height(45);
-		bt.Width(256);
-		bt.Content(panel);
-
-		slider.Width(230);
-		slider2.Width(230);
-
-		// flyout
-		Flyout flyout;
-		flyout.Content(stackPanel);
-		bt.Flyout(flyout);
-
-		nvGrid.Children().InsertAt(0, mainpanel);
+	void AddToggle(StackPanel const& panel, std::shared_ptr<Layout> const& layout,
+		Setting setting, const wchar_t* label)
+	{
+		CheckBox toggle;
+		toggle.Content(box_value(hstring(label)));
+		toggle.IsChecked(Read(setting) != 0);
+		toggle.Click([layout, setting](auto const& sender, auto const&) noexcept {
+			try
+			{
+				auto box = sender.template as<CheckBox>();
+				if (!Write(setting, box.IsChecked().Value() ? 1 : 0))
+					box.IsChecked(Read(setting) != 0);
+				layout->Apply();
+			}
+			catch (...) { TSMLOG(L"Could not update %s", setting.name); }
+		});
+		panel.Children().Append(toggle);
 	}
-	return ERROR_SUCCESS;
+
+	void AddSlider(StackPanel const& panel, Grid const& root, Setting setting, double width)
+	{
+		TextBlock label;
+		label.FontSize(13.0);
+		label.Text(setting.name);
+		panel.Children().Append(label);
+
+		Slider slider;
+		slider.Minimum(0);
+		slider.Maximum(100);
+		slider.StepFrequency(1);
+		slider.Width(width);
+		slider.Value(Read(setting));
+		slider.Resources().Insert(box_value(L"TranslucentSM.SettingsSlider"), box_value(true));
+		slider.Loaded([](auto const& sender, auto const&) noexcept {
+			try
+			{
+				auto control = sender.template as<Slider>();
+				for (auto name : { L"HorizontalDecreaseRect", L"HorizontalTrackValueRect", L"SliderInnerThumb" })
+					if (auto part = FindDescendantByName(control, name)) WatchHighlight(part);
+			}
+			catch (...) { TSMLOG(L"Settings slider highlight failed hr=0x%08X", winrt::to_hresult().value); }
+		});
+		slider.ValueChanged([weakRoot = make_weak(root), setting](auto const& sender, auto const&) noexcept {
+			try
+			{
+				auto value = sender.template as<Slider>().Value();
+				if (!Write(setting, static_cast<DWORD>(std::lround(value)))) return;
+				if (auto current = weakRoot.get())
+				{
+					auto settings = TintSettings::ReadCurrent();
+					ApplyBackground(FindDescendantByName(current, L"AcrylicBorder"), Surface::StartBackground, settings);
+					ApplyBackground(FindDescendantByName(current, L"BackgroundElement"), Surface::StartUnderlay, settings);
+				}
+			}
+			catch (...) { TSMLOG(L"Could not update %s", setting.name); }
+		});
+		panel.Children().Append(slider);
+	}
+}
+
+void AddSettingsPanel(Grid const& rootGrid)
+{
+	if (FindDescendantByName(rootGrid, ButtonName)) return;
+
+	// When there is no settings button, the root still needs an idempotent
+	// marker so replayed diagnostics don't register more visibility callbacks.
+	const auto applied = box_value(L"TranslucentSM.LayoutApplied");
+	if (rootGrid.Resources().HasKey(applied)) return;
+	auto layout = std::make_shared<Layout>(rootGrid);
+	layout->Apply();
+	if (!Read(EditButton))
+	{
+		rootGrid.Resources().Insert(applied, box_value(true));
+		return;
+	}
+
+	auto places = FindDescendantByName(rootGrid, L"NavigationPanePlacesListView");
+	auto root = FindDescendantByName(places, L"Root");
+	Grid destination{ nullptr };
+	if (root && VisualTreeHelper::GetChildrenCount(root) > 0)
+		destination = VisualTreeHelper::GetChild(root, 0).try_as<Grid>();
+	const bool modern = !!destination;
+	if (!modern) destination = FindDescendantByName(rootGrid, L"RootPanel").try_as<Grid>();
+	if (!destination)
+	{
+		rootGrid.Resources().Insert(applied, box_value(true));
+		return;
+	}
+
+	StackPanel panel;
+	AddSlider(panel, rootGrid, Tint, modern ? 160 : 230);
+	AddSlider(panel, rootGrid, Luminosity, modern ? 160 : 230);
+	if (layout->search.element.get()) AddToggle(panel, layout, HideSearch, L"Hide search box");
+	if (layout->overlay.get()) AddToggle(panel, layout, HideBorder, L"Hide white border");
+	if (layout->suggestions.element.get() || layout->more.element.get() || layout->header.element.get())
+		AddToggle(panel, layout, HideRecommended, L"Hide recommended");
+
+	Button button;
+	button.Name(ButtonName);
+	button.BorderThickness({});
+	button.Background(SolidColorBrush(Colors::Transparent()));
+	ToolTipService::SetToolTip(button, box_value(L"TranslucentSM settings"));
+	FontIcon icon;
+	icon.Glyph(L"\uE713");
+	icon.FontFamily(Media::FontFamily(modern ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets"));
+	icon.FontSize(16);
+	Flyout flyout;
+	flyout.Content(panel);
+	button.Flyout(flyout);
+
+	if (modern)
+	{
+		button.Content(icon);
+		button.Margin({ -40, 0, 0, 0 });
+		button.Padding({ 11, 11, 11, 11 });
+		button.Width(38);
+		destination.Children().Append(button);
+	}
+	else
+	{
+		StackPanel content;
+		content.Orientation(Orientation::Horizontal);
+		icon.Margin({ 11, 11, 11, 11 });
+		content.Children().Append(icon);
+		TextBlock label;
+		label.Text(L"TranslucentSM settings");
+		label.Margin({ 5, 13, 0, 0 });
+		content.Children().Append(label);
+		button.Content(content);
+		button.HorizontalAlignment(HorizontalAlignment::Left);
+		button.Height(45);
+		button.Width(256);
+		button.Margin({ 0, -94, 0, 0 });
+		Grid::SetRow(button, 3);
+		Canvas::SetZIndex(button, 10);
+		destination.Children().InsertAt(0, button);
+	}
 }

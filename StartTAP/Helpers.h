@@ -1,47 +1,23 @@
 #pragma once
 #include "framework.h"
+#include "Settings.h"
 
-template <typename T>
-T convert_from_abi(com_ptr<::IInspectable> from)
+inline FrameworkElement FindDescendantByName(DependencyObject const& root, hstring const& name,
+	std::wstring_view alternateType = {})
 {
-	T to{ nullptr }; // `T` is a projected type.
-
-	winrt::check_hresult(from->QueryInterface(winrt::guid_of<T>(),
-		winrt::put_abi(to)));
-
-	return to;
-}
-
-static DependencyObject FindDescendantByName(DependencyObject root, hstring name)
-{
-	if (root == nullptr) return nullptr;
-
-	int count = VisualTreeHelper::GetChildrenCount(root);
-	for (int i = 0; i < count; i++)
+	if (!root) return nullptr;
+	const int count = VisualTreeHelper::GetChildrenCount(root);
+	for (int i = 0; i < count; ++i)
 	{
-		DependencyObject child = VisualTreeHelper::GetChild(root, i);
-		if (child == nullptr) continue;
-
-		hstring childName = child.GetValue(FrameworkElement::NameProperty()).as<hstring>();
-		if (childName == name)
-			return child;
-
-		DependencyObject result = FindDescendantByName(child, name);
-		if (result != nullptr)
+		auto child = VisualTreeHelper::GetChild(root, i);
+		if (auto element = child.try_as<FrameworkElement>())
+		{
+			if (element.Name() == name ||
+				(!alternateType.empty() && winrt::get_class_name(element) == alternateType))
+				return element;
+		}
+		if (auto result = FindDescendantByName(child, name, alternateType))
 			return result;
 	}
-
 	return nullptr;
-}
-
-static DWORD GetVal(LPCWSTR val)
-{
-	DWORD dw, dwSize = sizeof(DWORD);
-	RegGetValue(HKEY_CURRENT_USER, L"Software\\TranslucentSM", val, RRF_RT_DWORD, NULL, &dw, &dwSize);
-	return dw;
-}
-
-static HRESULT SetVal(HKEY subkey, LPCWSTR key, DWORD val)
-{
-	return RegSetValueEx(subkey, key, 0, REG_DWORD, (const BYTE*)&val, sizeof(val));
 }

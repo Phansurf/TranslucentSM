@@ -1,41 +1,34 @@
 #pragma once
 #include "framework.h"
+#include "PanelRules.h"
+#include "Settings.h"
 
-// export variables
-extern int64_t token, token_vis;
-static double pad = 15;
-
-extern double oldSrchHeight;
-extern Thickness oldSrchMar;
-
-extern DWORD dwOpacity, dwLuminosity, dwHide, dwBorder, dwRec;
+namespace tsm
+{
+	bool ApplyBackground(FrameworkElement const& element, Surface surface, TintSettings settings);
+	void WatchBackground(FrameworkElement const& element, Surface surface);
+}
 
 struct VisualTreeWatcher : winrt::implements<VisualTreeWatcher, IVisualTreeServiceCallback2, winrt::non_agile>
 {
-public:
-	VisualTreeWatcher(winrt::com_ptr<IUnknown> site);
-	VisualTreeWatcher(const VisualTreeWatcher&) = delete;
-	VisualTreeWatcher& operator=(const VisualTreeWatcher&) = delete;
+	explicit VisualTreeWatcher(winrt::com_ptr<IUnknown> const& site);
+	void AdviseVisualTreeChange(void (*completed)(HRESULT));
 
-	VisualTreeWatcher(VisualTreeWatcher&&) = delete;
-	VisualTreeWatcher& operator=(VisualTreeWatcher&&) = delete;
-
-	void AdviseVisualTreeChange();
-	void TryApplyAcrylicTint(InstanceHandle handle);
-
-private:
-	HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) override;
-	HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle element, VisualElementState elementState, LPCWSTR context) noexcept override;
-
-	template<typename T>
-	T FromHandle(InstanceHandle handle)
+	void CancelRegistration() noexcept
 	{
-		IInspectable obj;
-		winrt::check_hresult(m_XamlDiagnostics->GetIInspectableFromHandle(handle, reinterpret_cast<::IInspectable**>(winrt::put_abi(obj))));
-
-		return obj.as<T>();
+		m_cancelled.store(true);
+		if (m_stop) SetEvent(m_stop.get());
 	}
 
+private:
+	winrt::handle m_stop{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+	std::atomic<bool> m_cancelled{ false };
+	std::atomic<bool> m_replaying{ false };
+	std::atomic<unsigned> m_activity{ 0 };
+	HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) noexcept override;
+	HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle element, VisualElementState elementState, LPCWSTR context) noexcept override;
+	FrameworkElement FromHandle(InstanceHandle handle) const;
+
 	winrt::com_ptr<IXamlDiagnostics> m_XamlDiagnostics;
-	winrt::com_ptr<VisualTreeWatcher> m_selfPtr;
+	tsm::Host m_host;
 };

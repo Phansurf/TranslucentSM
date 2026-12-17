@@ -181,24 +181,42 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClInclude Include="framework.h" />
+    <ClInclude Include="Diagnostics.h" />
     <ClInclude Include="Helpers.h" />
+    <ClInclude Include="Highlights.h" />
+    <ClInclude Include="HighlightBinding.h" />
+    <ClInclude Include="Log.h" />
+    <ClInclude Include="PanelRules.h" />
+    <ClInclude Include="Settings.h" />
+    <ClInclude Include="SettingsWatch.h" />
     <ClInclude Include="misc.h" />
     <ClInclude Include="Resource.h" />
     <ClInclude Include="VisualTreeWatcher.h" />
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="dllmain.cpp" />
+    <ClCompile Include="Highlights.cpp">
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
     <ClCompile Include="misc.cpp" />
     <ClCompile Include="VisualTreeWatcher.cpp" />
+    <ClCompile Include="WidgetBoard.cpp">
+      <AdditionalIncludeDirectories>$(IntDir)WinUI;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <AdditionalOptions>/bigobj %(AdditionalOptions)</AdditionalOptions>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <None Include="exports.def" />
+    <None Include="GenerateWinUI.ps1" />
     <None Include="packages.config" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="Resource.rc" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="GenerateWidgetProjections" BeforeTargets="ClCompile" Condition="'$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -NonInteractive -File &quot;$(ProjectDir)GenerateWinUI.ps1&quot; -OutputDirectory &quot;$(IntDir)WinUI&quot; -WindowsMetadata &quot;$(WindowsSdkDir)UnionMetadata\$(WindowsTargetPlatformVersion)\Windows.winmd&quot; -RuntimeDirectory &quot;$(WinUIRuntimeDirectory)&quot;" />
+  </Target>
   <ImportGroup Label="ExtensionTargets">
     <Import Project="..\packages\Microsoft.Web.WebView2.1.0.1264.42\build\native\Microsoft.Web.WebView2.targets" Condition="Exists('..\packages\Microsoft.Web.WebView2.1.0.1264.42\build\native\Microsoft.Web.WebView2.targets')" />
     <Import Project="..\packages\Microsoft.Windows.CppWinRT.2.0.230706.1\build\native\Microsoft.Windows.CppWinRT.targets" Condition="Exists('..\packages\Microsoft.Windows.CppWinRT.2.0.230706.1\build\native\Microsoft.Windows.CppWinRT.targets')" />

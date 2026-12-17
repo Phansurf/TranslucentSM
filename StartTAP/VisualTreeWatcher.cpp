@@ -1,97 +1,316 @@
 #include "VisualTreeWatcher.h"
-#include "Helpers.h"
 #include "misc.h"
+#include "Log.h"
+#include "Helpers.h"
+#include "SettingsWatch.h"
+#include "Highlights.h"
+#include "Diagnostics.h"
+#include <winrt/Windows.UI.Composition.h>
+#include <cmath>
+#include <memory>
 
-DWORD dwOpacity = 0, dwLuminosity = 0, dwHide = 0, dwBorder = 0, dwRec = 0;
+void StyleWidgetElement(IXamlDiagnostics* diagnostics, InstanceHandle handle);
 
-double oldSrchHeight;
-Thickness oldSrchMar;
-int64_t token = NULL, token_vis = NULL;
-
-static bool g_isExplorer = false;
-
-static bool DetectExplorer()
+namespace
 {
-	wchar_t name[MAX_PATH];
-	if (GetModuleFileNameW(NULL, name, MAX_PATH))
+	using namespace tsm;
+
+	Host CurrentHost()
 	{
-		std::wstring path(name);
-		for (auto& c : path) c = towlower(c);
-		return path.find(L"explorer.exe") != std::wstring::npos;
+		wchar_t path[MAX_PATH]{};
+		DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+		if (!length || length >= ARRAYSIZE(path)) return Host::Unknown;
+		const auto slash = wcsrchr(path, L'\\');
+		return HostFor(slash ? slash + 1 : path);
 	}
-	return false;
-}
 
-VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> site)
-	: m_selfPtr(this, winrt::take_ownership_from_abi_t{}),
-	m_XamlDiagnostics(site.as<IXamlDiagnostics>())
-{
-	g_isExplorer = DetectExplorer();
-	this->AddRef();
-
-	HANDLE thread = CreateThread(
-		nullptr, 0,
-		[](LPVOID lpParam) -> DWORD {
-			auto watcher = reinterpret_cast<VisualTreeWatcher*>(lpParam);
-			try { watcher->AdviseVisualTreeChange(); } catch (...) {}
-			return 0;
-		},
-		this, 0, nullptr);
-	if (thread) CloseHandle(thread);
-}
-
-void VisualTreeWatcher::AdviseVisualTreeChange() {
-	const auto treeService = m_XamlDiagnostics.as<IVisualTreeService3>();
-	winrt::check_hresult(treeService->AdviseVisualTreeChange(this));
-}
-
-void VisualTreeWatcher::TryApplyAcrylicTint(InstanceHandle handle)
-{
-	try
+	Brush Background(FrameworkElement const& element)
 	{
-		IInspectable obj;
-		winrt::check_hresult(m_XamlDiagnostics->GetIInspectableFromHandle(handle,
-			reinterpret_cast<::IInspectable**>(winrt::put_abi(obj))));
+		if (auto border = element.try_as<Border>()) return border.Background();
+		if (auto panel = element.try_as<Panel>()) return panel.Background();
+		if (auto control = element.try_as<Control>()) return control.Background();
+		return nullptr;
+	}
 
-		auto panel = obj.try_as<Panel>();
-		if (panel)
+	bool SetBackground(FrameworkElement const& element, Brush const& brush)
+	{
+		if (auto border = element.try_as<Border>()) border.Background(brush);
+		else if (auto panel = element.try_as<Panel>()) panel.Background(brush);
+		else if (auto control = element.try_as<Control>()) control.Background(brush);
+		else return false;
+		return true;
+	}
+
+	bool InsideInputSwitcher(DependencyObject element)
+	{
+		// Query live ancestry only for acrylic candidates. Removed/reused diagnostics
+		// handles and simultaneous flyouts on different UI threads share no state.
+		while ((element = VisualTreeHelper::GetParent(element)))
 		{
-			auto bg = panel.Background();
-			if (bg)
+			if (IsInputSwitcher(winrt::get_class_name(element))) return true;
+		}
+		return false;
+	}
+
+	bool InsideDesktopToast(DependencyObject element)
+	{
+		// Desktop banners and the saved notifications in Win+N can use the
+		// same card template. Only paint the border in the desktop toast host.
+		while ((element = VisualTreeHelper::GetParent(element)))
+		{
+			if (auto grid = element.try_as<Grid>())
 			{
-				auto acrylic = bg.try_as<AcrylicBrush>();
-				if (acrylic)
+				const auto name = grid.Name();
+				if (name == L"NotificationCenterGrid") return false;
+				if (name == L"ToastCenterMainGrid") return true;
+			}
+			if (get_class_name(element) == L"ActionCenter.ToastCenterView") return true;
+		}
+		return false;
+	}
+
+	DependencyProperty BackgroundProperty(FrameworkElement const& target)
+	{
+		if (target.try_as<Border>()) return Border::BackgroundProperty();
+		if (target.try_as<Panel>()) return Panel::BackgroundProperty();
+		if (target.try_as<Control>()) return Control::BackgroundProperty();
+		return nullptr;
+	}
+
+	// Callbacks belong to the element and hold no strong reference back to it.
+	// Coalesce template updates on its dispatcher, outside property notification.
+	struct BackgroundBinding : std::enable_shared_from_this<BackgroundBinding>
+	{
+		weak_ref<FrameworkElement> target;
+		Surface surface;
+		bool applying = false;
+		bool queued = false;
+		SettingsWatch settingsWatch;
+
+		void ObserveSettings(CoreDispatcher const& dispatcher)
+		{
+			settingsWatch.Start([dispatcher, weak = weak_from_this()] {
+				dispatcher.RunAsync(CoreDispatcherPriority::Normal, [weak]() noexcept {
+					if (auto binding = weak.lock())
+					{
+						binding->settingsWatch.Arm();
+						binding->Refresh();
+					}
+				});
+			});
+		}
+
+		BackgroundBinding(FrameworkElement const& element, Surface kind)
+			: target(make_weak(element)), surface(kind) {}
+
+		void Refresh() noexcept
+		{
+			if (applying) return;
+			applying = true;
+			try
+			{
+				if (auto element = target.get())
 				{
-					dwOpacity = GetVal(L"TintOpacity");
-					dwLuminosity = GetVal(L"TintLuminosityOpacity");
-					if (dwOpacity > 100) dwOpacity = 100;
-					if (dwLuminosity > 100) dwLuminosity = 100;
-					acrylic.TintOpacity(double(dwOpacity) / 100);
-					acrylic.TintLuminosityOpacity(double(dwLuminosity) / 100);
-					return;
+					const auto values = TintSettings::ReadCurrent();
+					if (ApplyBackground(element, surface, values))
+					{
+						auto painted = Background(element).try_as<AcrylicBrush>();
+						if (painted && tsmlog::Enabled())
+						{
+							auto base = painted.try_as<IXamlCompositionBrushBaseProtected>();
+							auto render = base ? base.CompositionBrush() : nullptr;
+							TSMLOG(L"Acrylic %d name=%s tint=%.2f lum=%.2f rgb=%06X op=%.2f render=%s",
+								static_cast<int>(surface), element.Name().c_str(), painted.TintOpacity(),
+								painted.TintLuminosityOpacity().Value(), values.rgb, painted.Opacity(),
+								render ? get_class_name(render).c_str() : L"pending");
+						}
+					}
 				}
 			}
+			catch (...) { TSMLOG(L"Flyout update failed hr=0x%08X", winrt::to_hresult().value); }
+			applying = false;
 		}
-		auto border = obj.try_as<Border>();
-		if (border)
+
+		void Schedule() noexcept
 		{
-			auto bg = border.Background();
-			if (bg)
+			if (queued || applying) return;
+			try
 			{
-				auto acrylic = bg.try_as<AcrylicBrush>();
-				if (acrylic)
-				{
-					dwOpacity = GetVal(L"TintOpacity");
-					dwLuminosity = GetVal(L"TintLuminosityOpacity");
-					if (dwOpacity > 100) dwOpacity = 100;
-					if (dwLuminosity > 100) dwLuminosity = 100;
-					acrylic.TintOpacity(double(dwOpacity) / 100);
-					acrylic.TintLuminosityOpacity(double(dwLuminosity) / 100);
-				}
+				auto element = target.get();
+				if (!element) return;
+				queued = true;
+				element.Dispatcher().RunAsync(CoreDispatcherPriority::Normal, [self = shared_from_this()]() noexcept {
+					self->queued = false;
+					self->Refresh();
+				});
 			}
+			catch (...) { queued = false; }
+		}
+	};
+
+	void ApplySurface(FrameworkElement const& element, Surface surface, Host host)
+	{
+		if (surface == Surface::Highlight)
+		{
+			WatchHighlight(element, host);
+			return;
+		}
+		if (surface == Surface::StartRoot)
+		{
+			if (auto root = element.try_as<Grid>()) AddSettingsPanel(root);
+			return;
+		}
+
+		if (surface == Surface::InputRoot)
+		{
+			// Some builds report the unnamed background before its parent. Resolve
+			// it again from the complete switcher template when the root loads.
+			auto overlay = FindDescendantByName(element, L"OverlayPanel");
+			if (overlay)
+			{
+				auto background = VisualTreeHelper::GetParent(overlay).try_as<Grid>();
+				if (background && background.Name().empty())
+					WatchBackground(background, Surface::InputCandidate);
+			}
+			return;
+		}
+		if (surface == Surface::InputCandidate &&
+			(!Background(element).try_as<AcrylicBrush>() || !InsideInputSwitcher(element))) return;
+		WatchBackground(element, surface);
+	}
+
+	void LogElementProperties(FrameworkElement const& element)
+	{
+		auto bg = Background(element);
+		if (auto acrylic = bg.try_as<AcrylicBrush>())
+		{
+			auto luminosity = acrylic.TintLuminosityOpacity();
+			const auto c = acrylic.TintColor();
+			const auto f = acrylic.FallbackColor();
+			TSMLOG(L"PROPS AcrylicBrush tint=%.2f lum=%.2f op=%.2f host=%d color=%02X%02X%02X%02X fallback=%02X%02X%02X%02X",
+				acrylic.TintOpacity(), luminosity ? luminosity.Value() : -1.0, acrylic.Opacity(),
+				acrylic.BackgroundSource() == AcrylicBackgroundSource::HostBackdrop, c.A, c.R, c.G, c.B, f.A, f.R, f.G, f.B);
+		}
+		else if (auto solid = bg.try_as<SolidColorBrush>())
+		{
+			auto c = solid.Color();
+			TSMLOG(L"PROPS SolidColorBrush color=#%02X%02X%02X%02X op=%.2f",
+				c.A, c.R, c.G, c.B, solid.Opacity());
 		}
 	}
-	catch (...) {}
+}
+
+void tsm::WatchBackground(FrameworkElement const& element, Surface surface)
+{
+	if (!element || (!IsFlyout(surface) && surface != Surface::StartBackground &&
+		surface != Surface::StartUnderlay && surface != Surface::Search)) return;
+	if (surface == Surface::Toast && !InsideDesktopToast(element)) return;
+	auto property = BackgroundProperty(element);
+	if (!property) return;
+	const auto marker = box_value(L"TranslucentSM.BackgroundBinding");
+	if (element.Resources().HasKey(marker)) return;
+
+	auto binding = std::make_shared<BackgroundBinding>(element, surface);
+	binding->ObserveSettings(element.Dispatcher());
+	auto changed = [binding](DependencyObject const&, DependencyProperty const&) noexcept {
+		binding->Schedule();
+	};
+	element.RegisterPropertyChangedCallback(property, changed);
+	element.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(), changed);
+	element.Loaded([binding](auto const&, auto const&) noexcept { binding->Schedule(); });
+	element.ActualThemeChanged([binding](auto const&, auto const&) noexcept { binding->Schedule(); });
+	element.Resources().Insert(marker, box_value(true));
+	binding->Refresh();
+}
+
+bool tsm::ApplyBackground(FrameworkElement const& element, Surface surface, TintSettings settings)
+{
+	if (!element || surface == Surface::None || surface == Surface::StartRoot ||
+		surface == Surface::InputRoot || surface == Surface::Highlight) return false;
+	if (surface == Surface::Toast && !InsideDesktopToast(element)) return false;
+	auto bg = Background(element);
+	auto original = bg.try_as<AcrylicBrush>();
+	if (!original && (surface == Surface::InputCandidate || surface == Surface::OverflowContainer ||
+		surface == Surface::Media || surface == Surface::StartUnderlay)) return false;
+
+	if (bg && !original && !bg.try_as<SolidColorBrush>()) return false;
+	const auto color = settings.ColorValue<Color>();
+	auto fallback = settings.FallbackValue<Color>();
+	if (ViewManagement::AccessibilitySettings().HighContrast() || !ViewManagement::UISettings().AdvancedEffectsEnabled())
+		fallback.A = 255;
+	// Preserve the template's source. Some hosts supply their own blurred
+	// backing visual behind XAML and use in-app acrylic above that visual.
+	const auto source = original ? original.BackgroundSource() :
+		(surface == Surface::Toast ? AcrylicBackgroundSource::Backdrop : AcrylicBackgroundSource::HostBackdrop);
+	const double tint = surface == Surface::StartUnderlay ? 0.0 : settings.tint;
+	if (original &&
+		!original.AlwaysUseFallback() && original.TintColor() == color && original.FallbackColor() == fallback)
+	{
+		auto lum = original.TintLuminosityOpacity();
+		if (lum && std::abs(original.TintOpacity() - tint) < 0.0001 &&
+			std::abs(lum.Value() - settings.luminosity) < 0.0001 &&
+			original.Opacity() == 1.0) return true;
+	}
+
+	// Keep the blurred layer at full coverage. Reducing Brush.Opacity mixes
+	// sharp desktop pixels back in, even when the tint and luminosity match.
+	AcrylicBrush brush;
+	brush.BackgroundSource(source);
+	if (original) brush.TintTransitionDuration(original.TintTransitionDuration());
+	brush.AlwaysUseFallback(false);
+	brush.TintColor(color);
+	brush.FallbackColor(fallback);
+	brush.Opacity(1.0);
+	brush.TintOpacity(tint);
+	brush.TintLuminosityOpacity(settings.luminosity);
+	return SetBackground(element, brush);
+}
+
+VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> const& site)
+	: m_XamlDiagnostics(site.as<IXamlDiagnostics>()), m_host(CurrentHost())
+{
+	TSMLOG_INIT(nullptr);
+	TSMLOG(L"watcher created host=%d", static_cast<int>(m_host));
+}
+
+void VisualTreeWatcher::AdviseVisualTreeChange(void (*completed)(HRESULT))
+{
+	// Advise can synchronously replay the tree. Keep this watcher alive during
+	// registration without a permanent self-reference or a thread in its ctor.
+	std::thread([watcher = get_strong(), completed]() mutable {
+		const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		HRESULT hr = init;
+		try
+		{
+			winrt::check_hresult(init);
+			const auto service = watcher->m_XamlDiagnostics.as<IVisualTreeService3>();
+			hr = tsm::RegisterWatcher([&]() -> HRESULT {
+				if (watcher->m_cancelled.load()) return E_ABORT;
+				watcher->m_replaying = true;
+				const auto status = service->AdviseVisualTreeChange(watcher.get());
+				watcher->m_replaying = false;
+				if (FAILED(status)) TSMLOG(L"XAML subscription hr=0x%08X", status);
+				return status;
+			}, [&] { return service->UnadviseVisualTreeChange(watcher.get()); },
+			[&] { return watcher->m_activity.load(); },
+			[&](DWORD delay) {
+				return watcher->m_stop && WaitForSingleObject(watcher->m_stop.get(), delay) == WAIT_TIMEOUT;
+			});
+		}
+		catch (...) { hr = winrt::to_hresult().value; }
+		TSMLOG(L"watcher AdviseVisualTreeChange hr=0x%08X", hr);
+		if (completed && !watcher->m_cancelled.load()) completed(hr);
+		watcher = nullptr;
+		if (SUCCEEDED(init)) CoUninitialize();
+	}).detach();
+}
+
+FrameworkElement VisualTreeWatcher::FromHandle(InstanceHandle handle) const
+{
+	winrt::Windows::Foundation::IInspectable obj;
+	if (!handle || FAILED(m_XamlDiagnostics->GetIInspectableFromHandle(handle,
+		reinterpret_cast<::IInspectable**>(winrt::put_abi(obj))))) return nullptr;
+	return obj.try_as<FrameworkElement>();
 }
 
 HRESULT VisualTreeWatcher::OnElementStateChanged(InstanceHandle, VisualElementState, LPCWSTR) noexcept
@@ -99,175 +318,66 @@ HRESULT VisualTreeWatcher::OnElementStateChanged(InstanceHandle, VisualElementSt
 	return S_OK;
 }
 
-HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType)
+HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, VisualElement element,
+	VisualMutationType mutationType) noexcept
 {
-	if (mutationType == Add)
+	if (mutationType != Add || m_host == Host::Unknown || m_cancelled.load()) return S_OK;
+	m_activity.fetch_add(1, std::memory_order_relaxed);
+	try
 	{
-		const std::wstring_view type{ element.Type, SysStringLen(element.Type) };
-		const std::wstring_view name{ element.Name, SysStringLen(element.Name) };
-
-		if (name == L"AcrylicBorder")
+		const std::wstring_view type = element.Type ? std::wstring_view(element.Type, SysStringLen(element.Type)) : L"";
+		const std::wstring_view name = element.Name ? std::wstring_view(element.Name, SysStringLen(element.Name)) : L"";
+		const auto surface = tsm::Match(m_host, type, name);
+		if (m_host == Host::Widgets && surface != Surface::None)
 		{
-			dwOpacity = GetVal(L"TintOpacity");
-			dwLuminosity = GetVal(L"TintLuminosityOpacity");
-			if (dwOpacity > 100) dwOpacity = 100;
-			if (dwLuminosity > 100) dwLuminosity = 100;
-			Border acrylicBorder = FromHandle<Border>(element.Handle);
-			acrylicBorder.Background().as<AcrylicBrush>().TintOpacity(double(dwOpacity) / 100);
-			acrylicBorder.Background().as<AcrylicBrush>().TintLuminosityOpacity(double(dwLuminosity) / 100);
+			StyleWidgetElement(m_XamlDiagnostics.get(), element.Handle);
+			return S_OK;
 		}
-		else if (name == L"BackgroundElement" && type == L"Windows.UI.Xaml.Controls.Border")
+		static std::atomic<unsigned> logCount{ 0 };
+		const bool log = surface != Surface::None && surface != Surface::InputCandidate && surface != Surface::Highlight &&
+			tsmlog::Enabled() && logCount.fetch_add(1) < 2000;
+		if (surface == Surface::None) return S_OK;
+		auto target = FromHandle(element.Handle);
+		if (log)
 		{
-			if (g_isExplorer)
+			TSMLOG(L"ADD parent=0x%llX handle=0x%llX type=%s name=%s",
+				relation.Parent, element.Handle, type.data(), name.data());
+			try { if (target) LogElementProperties(target); } catch (...) {}
+		}
+		if (!target) return S_OK;
+
+		// Initial diagnostics can arrive before templates, ancestors and theme
+		// brushes exist. A one-shot Loaded handler also covers lazy flyouts.
+		if (target.IsLoaded())
+		{
+			// Explorer can enumerate several XAML islands in one synchronous
+			// replay. Avoid changing brushes in the middle of that traversal.
+			if (m_host == Host::Explorer && m_replaying.load())
 			{
-				dwBorder = GetVal(L"HideBorder");
-				auto backElement = FromHandle<Border>(element.Handle);
-				auto bg = backElement.Background();
-				if (bg)
+				target.Dispatcher().RunAsync(CoreDispatcherPriority::Normal,
+					[weak = make_weak(target), surface]() noexcept {
+						try { if (auto current = weak.get()) ApplySurface(current, surface, Host::Explorer); }
+						catch (...) { TSMLOG(L"Explorer style failed hr=0x%08X", winrt::to_hresult().value); }
+					});
+			}
+			else ApplySurface(target, surface, m_host);
+		}
+		else
+		{
+			if (surface == Surface::InputCandidate && !Background(target).try_as<AcrylicBrush>() &&
+				!InsideInputSwitcher(target)) return S_OK;
+			auto token = std::make_shared<winrt::event_token>();
+			*token = target.Loaded([surface, token, host = m_host](auto const& sender, auto const&) noexcept {
+				try
 				{
-					auto acrylic = bg.try_as<AcrylicBrush>();
-					if (acrylic && dwBorder == 1)
-						acrylic.TintOpacity(0);
+					auto loaded = sender.template as<FrameworkElement>();
+					loaded.Loaded(*token);
+					ApplySurface(loaded, surface, host);
 				}
-			}
-			else
-			{
-				auto backElement = FromHandle<Border>(element.Handle);
-				backElement.Background().as<AcrylicBrush>().TintOpacity(0);
-			}
-		}
-		else if (type == L"StartDocked.SearchBoxToggleButton")
-		{
-			dwHide = GetVal(L"HideSearch");
-			Control srch = FromHandle<Control>(element.Handle);
-			oldSrchMar = srch.Margin();
-			oldSrchHeight = srch.Height();
-			if (dwHide == 1)
-			{
-				srch.Height(0);
-				srch.Margin({0});
-			}
-			if (dwHide == 1) pad = srch.ActualHeight() + srch.Padding().Bottom + srch.Padding().Top + 55;
-		}
-		else if (name == L"RootGrid")
-		{
-			Grid rootContent = FromHandle<Grid>(element.Handle);
-			if (GetVal(L"EditButton")==1)
-			{
-				AddSettingsPanel(rootContent);
-			}
-		}
-		else if (name == L"AcrylicOverlay")
-		{
-			dwBorder = GetVal(L"HideBorder");
-			auto acrylicOverlay = FromHandle<Border>(element.Handle);
-			if (dwBorder == 1) acrylicOverlay.Background().as<SolidColorBrush>().Opacity(0);
-		}
-		else if (name == L"SuggestionsParentContainer" || name == L"ShowMoreSuggestions")
-		{
-			dwRec = GetVal(L"HideRecommended");
-			auto elmnt = FromHandle<FrameworkElement>(element.Handle);
-			if (dwRec == 1) elmnt.Visibility(Visibility::Collapsed);
-		}
-		else if (name == L"TopLevelSuggestionsListHeader")
-		{
-			dwRec = GetVal(L"HideRecommended");
-			auto elmnt = FromHandle<FrameworkElement>(element.Handle);
-			if (dwRec == 1)
-			{
-				elmnt.Visibility(Visibility::Collapsed);
-				if (token_vis == NULL)
-				{
-					token_vis = elmnt.RegisterPropertyChangedCallback(UIElement::VisibilityProperty(),
-						[](DependencyObject sender, DependencyProperty property)
-						{
-							auto element = sender.try_as<FrameworkElement>();
-							element.Visibility(Visibility::Collapsed);
-						});
-				}
-			}
-		}
-		else if (name == L"StartMenuPinnedList")
-		{
-			dwRec = GetVal(L"HideRecommended");
-			if (dwRec == 1)
-			{
-				auto topLevelRoot = FromHandle<FrameworkElement>(relation.Parent);
-				static auto suggHeader = FindDescendantByName(topLevelRoot, L"TopLevelSuggestionsListHeader").as<FrameworkElement>();
-				static auto suggContainer = FindDescendantByName(topLevelRoot, L"SuggestionsParentContainer").as<FrameworkElement>();
-				static auto suggBtn = FindDescendantByName(topLevelRoot, L"ShowMoreSuggestions").as<FrameworkElement>();
-				auto pinList = FromHandle<FrameworkElement>(element.Handle);
-
-				static double height = pinList.Height() + suggContainer.ActualHeight() + suggBtn.ActualHeight();
-				if (token == NULL)
-				{
-					token = pinList.RegisterPropertyChangedCallback(FrameworkElement::HeightProperty(),
-						[](DependencyObject sender, DependencyProperty property)
-						{
-							auto element = sender.try_as<FrameworkElement>();
-							element.Height(height + pad);
-						});
-				}
-
-				pinList.Height(height + pad);
-				suggHeader.Visibility(Visibility::Collapsed);
-				suggContainer.Visibility(Visibility::Collapsed);
-				suggBtn.Visibility(Visibility::Collapsed);
-			}
-		}
-
-		// Explorer-specific: system tray overflow panel
-		if (g_isExplorer)
-		{
-			if (name == L"OverflowFlyoutBackgroundBorder")
-			{
-				dwOpacity = GetVal(L"TintOpacity");
-				dwLuminosity = GetVal(L"TintLuminosityOpacity");
-				if (dwOpacity > 100) dwOpacity = 100;
-				if (dwLuminosity > 100) dwLuminosity = 100;
-
-				auto border = FromHandle<Border>(element.Handle);
-
-				// Modify the existing AcrylicBrush background
-				auto bg = border.Background();
-				if (bg)
-				{
-					auto acrylic = bg.try_as<AcrylicBrush>();
-					if (acrylic)
-					{
-						acrylic.TintOpacity(double(dwOpacity) / 100);
-						acrylic.TintLuminosityOpacity(double(dwLuminosity) / 100);
-					}
-				}
-				else
-				{
-					// Win11 26200+: SystemBackdrop replaced AcrylicBrush,
-					// Background is NULL. Create our own brush.
-					AcrylicBrush brush;
-					brush.TintColor(Windows::UI::ColorHelper::FromArgb(255, 0, 0, 0));
-					brush.TintOpacity(double(dwOpacity) / 100);
-					brush.TintLuminosityOpacity(double(dwLuminosity) / 100);
-					brush.FallbackColor(Windows::UI::ColorHelper::FromArgb(255, 32, 32, 32));
-					border.Background(brush);
-				}
-
-				// The Opacity property controls overall panel translucency
-				// and is what actually drives the visible effect.
-				border.Opacity(1.0 - double(dwOpacity) / 200.0);
-			}
-			else if (type == L"SystemTray.NotificationAreaOverflow")
-			{
-				TryApplyAcrylicTint(element.Handle);
-			}
-		}
-
-		// Generic catch-all for any element with acrylic brush (both processes)
-		if (type.find(L"Border") != std::wstring_view::npos
-			|| type.find(L"Panel") != std::wstring_view::npos
-			|| type.find(L"Grid") != std::wstring_view::npos)
-		{
-			TryApplyAcrylicTint(element.Handle);
+				catch (...) { TSMLOG(L"Loaded failed hr=0x%08X", winrt::to_hresult().value); }
+			});
 		}
 	}
+	catch (...) { TSMLOG(L"OnVisualTreeChange failed hr=0x%08X", winrt::to_hresult().value); }
 	return S_OK;
 }
