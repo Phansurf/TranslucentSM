@@ -121,8 +121,36 @@ namespace
 			get_class_name(control) == L"ControlCenter.PaginatedToggleButton";
 	}
 
+	// The holiday name is a separate label from the day number. Calendar
+	// cells are recycled, so identify them by template role, never by text.
+	Control CalendarLabelOwner(TextBlock const& label)
+	{
+		if (label.Name() != L"LunarTextBlock") return nullptr;
+		CalendarViewDayItem day{ nullptr };
+		for (auto node = VisualTreeHelper::GetParent(label); node; node = VisualTreeHelper::GetParent(node))
+		{
+			if (!day) day = node.try_as<CalendarViewDayItem>();
+			if (auto grid = node.try_as<Grid>(); grid && grid.Name() == L"CalendarCenterGrid")
+				return day;
+		}
+		return nullptr;
+	}
+
+	SolidColorBrush HolidayBrush(TextBlock const& label)
+	{
+		auto base = label.GetAnimationBaseValue(TextBlock::ForegroundProperty()).try_as<SolidColorBrush>();
+		if (!base || !base.Opacity()) return nullptr;
+		const auto c = base.Color();
+		// The shell can keep the previous accent until it refreshes the
+		// month. Leave neutral, dimmed and transparent labels untouched.
+		if (!c.A || (c.R == c.G && c.G == c.B)) return nullptr;
+		return base;
+	}
+
 	Control HighlightOwner(FrameworkElement const& part, Host host)
 	{
+		if (auto label = part.try_as<TextBlock>(); label && (host == Host::ShellExperience || host == Host::Shell))
+			return CalendarLabelOwner(label);
 		const auto name = part.Name();
 		const bool sliderPart = name == L"SliderInnerThumb" || name == L"HorizontalDecreaseRect" ||
 			name == L"VerticalDecreaseRect" || name == L"HorizontalTrackValueRect" || name == L"VerticalTrackValueRect";
@@ -183,16 +211,22 @@ namespace
 	// A zero-duration overlay leaves the template's resource references and
 	// bindings intact. Stopping it exposes the current native brush, including
 	// theme, disabled and unchecked state changes made while it was active.
-	void Paint(Storyboard const& story, DependencyObject const& part, const wchar_t* property, Color color)
+	void OverlayValue(Storyboard const& story, DependencyObject const& part, const wchar_t* property,
+		winrt::Windows::Foundation::IInspectable const& value)
 	{
 		DiscreteObjectKeyFrame frame;
 		frame.KeyTime(KeyTime{});
-		frame.Value(SolidColorBrush(color));
+		frame.Value(value);
 		ObjectAnimationUsingKeyFrames animation;
 		animation.KeyFrames().Append(frame);
 		Storyboard::SetTarget(animation, part);
 		Storyboard::SetTargetProperty(animation, property);
 		story.Children().Append(animation);
+	}
+
+	void Paint(Storyboard const& story, DependencyObject const& part, const wchar_t* property, Color color)
+	{
+		OverlayValue(story, part, property, SolidColorBrush(color));
 	}
 
 	struct Highlight : std::enable_shared_from_this<Highlight>
@@ -229,6 +263,7 @@ namespace
 			if (owner.try_as<ToggleButton>()) stateProperty = ToggleButton::IsCheckedProperty();
 			else if (owner.try_as<ToggleSwitch>()) stateProperty = ToggleSwitch::IsOnProperty();
 			else if (owner.try_as<SelectorItem>()) stateProperty = SelectorItem::IsSelectedProperty();
+			else if (owner.try_as<CalendarViewDayItem>()) stateProperty = CalendarViewDayItem::DateProperty();
 			else stateProperty = nullptr;
 			if (stateProperty) stateToken = owner.RegisterPropertyChangedCallback(stateProperty, changed);
 		}
@@ -319,6 +354,18 @@ namespace
 				paint(L"SelectedBorderBrush", bar);
 				paint(L"SelectedHoverBorderBrush", thumb);
 				paint(L"SelectedPressedBorderBrush", bar);
+			}
+			else if (auto label = part.try_as<TextBlock>(); label && owner.try_as<CalendarViewDayItem>())
+			{
+				auto base = HolidayBrush(label);
+				if (!base) return Clear();
+				// Bold text distinguishes holidays without a bright accent. Scale
+				// the native alpha so adjacent months retain their dimming.
+				constexpr winrt::Windows::UI::Text::FontWeight bold{ 700 };
+				const auto neutral = tone(static_cast<uint8_t>(base.Color().A * base.Opacity() * 0.92 + 0.5));
+				if (overlay && Matches(label.Foreground(), neutral) && label.FontWeight() == bold) return;
+				paint(L"Foreground", neutral);
+				OverlayValue(story, label, L"FontWeight", box_value(bold));
 			}
 			else if (part.try_as<ListViewItemPresenter>() || part.try_as<GridViewItemPresenter>())
 			{
@@ -448,6 +495,42 @@ namespace
 		}
 	};
 
+	void BindHighlight(FrameworkElement const& part, Host host);
+
+	// Most cached days have no holiday. Only allocate a full binding when
+	// Windows assigns a colored brush, including when a date is recycled.
+	bool PrepareCalendarLabel(TextBlock const& label, Host host)
+	{
+		auto resources = label.Resources();
+		const auto pending = box_value(L"TranslucentSM.CalendarLabel");
+		const auto property = TextBlock::ForegroundProperty();
+		if (HolidayBrush(label))
+		{
+			if (resources.HasKey(pending))
+			{
+				label.UnregisterPropertyChangedCallback(property, unbox_value<int64_t>(resources.Lookup(pending)));
+				resources.Remove(pending);
+			}
+			return true;
+		}
+		if (resources.HasKey(pending)) return false;
+		auto token = label.RegisterPropertyChangedCallback(property,
+			[host](DependencyObject const& sender, auto const&) noexcept {
+				try
+				{
+					auto text = sender.as<TextBlock>();
+					if (!HolidayBrush(text)) return;
+					EnqueueHighlight(HighlightDispatcher(text), [weak = make_weak(text), host]() noexcept {
+						try { if (auto current = weak.get()) BindHighlight(current, host); }
+						catch (...) { TSMLOG(L"Calendar label binding failed hr=0x%08X", to_hresult().value); }
+					});
+				}
+				catch (...) { TSMLOG(L"Calendar label change failed hr=0x%08X", to_hresult().value); }
+			});
+		resources.Insert(pending, box_value(token));
+		return false;
+	}
+
 	void BindHighlight(FrameworkElement const& part, Host host)
 	{
 		if (host == Host::Widgets && (part.try_as<TextBlock>() || part.try_as<RichTextBlock>()))
@@ -460,6 +543,8 @@ namespace
 		if (!owner) return;
 		const auto marker = box_value(L"TranslucentSM.Highlight");
 		if (part.Resources().HasKey(marker)) return;
+		const bool calendarLabel = (host == Host::ShellExperience || host == Host::Shell) && part.try_as<TextBlock>();
+		if (calendarLabel && !PrepareCalendarLabel(part.as<TextBlock>(), host)) return;
 		auto binding = std::make_shared<Highlight>(part, host);
 		auto changed = [binding](auto const&, auto const&) noexcept { binding->Schedule(); };
 		if (part.try_as<ContentPresenter>() && !part.try_as<ListViewItemPresenter>() && !part.try_as<GridViewItemPresenter>())
@@ -470,6 +555,11 @@ namespace
 				group.CurrentStateChanged(changed);
 		}
 		else if (part.try_as<Shape>()) part.RegisterPropertyChangedCallback(Shape::FillProperty(), changed);
+		else if (calendarLabel)
+		{
+			part.RegisterPropertyChangedCallback(TextBlock::ForegroundProperty(), changed);
+			part.RegisterPropertyChangedCallback(TextBlock::TextProperty(), changed);
+		}
 
 		// Template controls outlive individual parts. Revoke callbacks on unload
 		// and find the new parent again when Windows reuses a template.

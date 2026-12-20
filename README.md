@@ -8,7 +8,7 @@ TranslucentSM customizes Windows shell backgrounds with acrylic. This fork of [r
 |---|---|---|
 | Start menu (Win) | `StartMenuExperienceHost.exe` | Styles `AcrylicBorder` and the acrylic underlay. The gear and visibility options depend on which Start controls exist. |
 | Search (Win+S) | `SearchHost.exe` | Styles `AppBorder` and `AccentAppBorder`. Content inside web views can still have its own background. |
-| Notifications and date (Win+N) | `ShellExperienceHost.exe` | Styles `NotificationCenterGrid` and `CalendarCenterGrid` independently. Today’s circle, date text, selection borders, checked Do Not Disturb bell and settings link use neutral brushes. |
+| Notifications and date (Win+N) | `ShellExperienceHost.exe` | Styles `NotificationCenterGrid` and `CalendarCenterGrid` independently. Today’s circle, date text, selection borders, checked Do Not Disturb bell and settings link use neutral brushes. Lunar holidays use bold neutral text at 92% of the original opacity. Ordinary dates keep their native styling. |
 | System notification banners (toasts) | `ShellExperienceHost.exe` | Applies acrylic to the [desktop toast border](https://github.com/ramensoftware/windows-11-notification-center-styling-guide#toast-notifications) inside the toast view. Preserves the message, buttons and animation. Cards saved in Win+N keep their own backgrounds. |
 | Hidden tray icons (^) | `explorer.exe` | Styles the overflow background, including templates with a solid or missing brush. |
 | Quick Settings (Win+A) | `ShellHost.exe` or `ShellExperienceHost.exe` | Styles `ControlCenterRegion` and the media card. Selected buttons, including split controls, switch fills and the active parts of sliders get neutral, translucent highlights. |

@@ -514,6 +514,23 @@ namespace
 		calendar.TodayBackground(accent);
 		calendar.TodayForeground(SolidColorBrush(Colors::Black()));
 		root.Children().Append(calendar);
+		auto day = Markup::XamlReader::Load(LR"(
+			<CalendarViewDayItem xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+				xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+				<CalendarViewDayItem.Template>
+					<ControlTemplate TargetType="CalendarViewDayItem">
+						<Grid>
+							<TextBlock x:Name="LunarTextBlock" Text="Ordinary day"/>
+							<TextBlock x:Name="DayNumber" Text="6"/>
+						</Grid>
+					</ControlTemplate>
+				</CalendarViewDayItem.Template>
+			</CalendarViewDayItem>)").as<CalendarViewDayItem>();
+		root.Children().Append(day);
+		TextBlock header;
+		header.Name(L"LunarTextBlock");
+		header.Foreground(accent);
+		root.Children().Append(header);
 		HyperlinkButton link;
 		link.Foreground(accent);
 		link.Content(box_value(L"Notification settings"));
@@ -530,6 +547,22 @@ namespace
 		root.Children().Append(row);
 		source.Content(root);
 		PumpUI();
+		auto lunar = FindDescendantByName(day, L"LunarTextBlock").as<TextBlock>();
+		const auto originalWeight = lunar.FontWeight();
+		auto number = FindDescendantByName(day, L"DayNumber").as<TextBlock>();
+		SolidColorBrush numberBrush(Color{ 255, 155, 155, 155 });
+		number.Foreground(numberBrush);
+		SolidColorBrush dimmed(Color{ 0x66, 255, 255, 255 });
+		lunar.Foreground(dimmed);
+		const auto textType = get_class_name(lunar);
+		CHECK(Match(Host::ShellExperience, textType, lunar.Name()) == Surface::Highlight);
+		CHECK(Match(Host::Shell, textType, lunar.Name()) == Surface::Highlight);
+		CHECK(Match(Host::Explorer, textType, lunar.Name()) == Surface::None);
+		CHECK(Match(Host::ShellExperience, textType, L"CurrentLunarDateTextBlock") == Surface::None);
+		CHECK(Match(Host::ShellExperience, textType, number.Name()) == Surface::None);
+		WatchHighlight(header, Host::ShellExperience);
+		WatchHighlight(lunar, Host::ShellExperience);
+		WatchHighlight(lunar, Host::ShellExperience);
 		auto item = FindDescendantByName(row, L"Root").as<ListViewItemPresenter>();
 		item.SelectionIndicatorBrush(accent);
 		const auto original = item.SelectedBackground();
@@ -548,6 +581,13 @@ namespace
 		WatchHighlight(link, Host::ShellExperience);
 		PumpUI();
 		CHECK(item.SelectedBackground() == original);
+		CHECK(lunar.Foreground() == dimmed && !lunar.Resources().HasKey(box_value(L"TranslucentSM.Highlight")));
+		CHECK(lunar.Resources().HasKey(box_value(L"TranslucentSM.CalendarLabel")));
+		lunar.Text(L"Holiday");
+		lunar.Foreground(accent);
+		PumpUI();
+		CHECK(!lunar.Resources().HasKey(box_value(L"TranslucentSM.CalendarLabel")));
+		CHECK(lunar.Resources().HasKey(box_value(L"TranslucentSM.Highlight")));
 		auto color = [](Brush const& brush) { return brush.as<SolidColorBrush>().Color(); };
 		if (!ViewManagement::AccessibilitySettings().HighContrast())
 		{
@@ -557,6 +597,11 @@ namespace
 				row.IsSelected(true);
 				PumpUI();
 				auto ink = theme == ElementTheme::Dark ? Colors::White() : Colors::Black();
+				auto holidayInk = ink;
+				holidayInk.A = 235;
+				CHECK(color(lunar.Foreground()) == holidayInk);
+				CHECK(lunar.FontWeight().Weight == 700);
+				CHECK(header.Foreground() == accent && number.Foreground() == numberBrush);
 				CHECK(color(calendar.TodayForeground()) == ink);
 				CHECK(color(link.Foreground()).R == ink.R && color(link.Foreground()).A >= 224);
 				CHECK(unbox_value<hstring>(link.Content()) == L"Notification settings");
@@ -575,13 +620,33 @@ namespace
 				CHECK(calendar.TodayBackground() == accent);
 				calendar.IsEnabled(true);
 			}
+			// Windows can change a date's role without replacing its TextBlock.
+			lunar.Text(L"Ordinary day");
+			lunar.Foreground(dimmed);
+			PumpUI();
+			CHECK(lunar.Foreground() == dimmed && lunar.FontWeight() == originalWeight);
+			SolidColorBrush alternate(Color{ 0xCC, 42, 82, 255 });
+			alternate.Opacity(0.5);
+			lunar.Text(L"Another holiday");
+			lunar.Foreground(alternate);
+			PumpUI();
+			CHECK((color(lunar.Foreground()) == Color{ 94, 0, 0, 0 }));
+			CHECK(lunar.FontWeight().Weight == 700);
+			day.IsEnabled(false);
+			PumpUI();
+			CHECK(lunar.Foreground() == alternate && lunar.FontWeight() == originalWeight);
+			day.IsEnabled(true);
+			PumpUI();
+			CHECK((color(lunar.Foreground()) == Color{ 94, 0, 0, 0 }));
+			CHECK(lunar.FontWeight().Weight == 700);
 		}
+		else CHECK(lunar.Foreground() == accent && lunar.FontWeight() == originalWeight);
 		CHECK(accent.Color().B == 11);
 		source.Content(nullptr);
 		PumpUI();
 		source.Close();
 		DestroyWindow(window);
-		puts("PASS calendar day, selected row, selection indicator and Explorer scope");
+		puts("PASS calendar day, holiday labels, date reuse, selected row, selection indicator and Explorer scope");
 	}
 
 	void CheckHighlights()

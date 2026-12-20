@@ -36,6 +36,8 @@ namespace tsm
 		if (host == Host::Widgets && (type == L"Controls.TextBlock" ||
 			type == L"Controls.RichTextBlock" || type == L"Controls.Button")) return true;
 		if ((host == Host::ShellExperience || host == Host::Shell) &&
+			type == L"Controls.TextBlock" && name == L"LunarTextBlock") return true;
+		if ((host == Host::ShellExperience || host == Host::Shell) &&
 			type == L"Controls.Button" && name.empty()) return true;
 		if (type == L"Controls.ContentPresenter")
 			return name == L"ContentPresenter" || name == L"Content";
