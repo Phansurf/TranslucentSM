@@ -617,7 +617,7 @@ namespace
 				</ToggleButton.Template>
 			</ToggleButton>)").as<ToggleButton>();
 		root.Children().Append(button);
-		auto slider = Markup::XamlReader::Load(LR"(
+		constexpr auto sliderTemplate = LR"(
 			<Slider xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
 				xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Value="40" Foreground="#FFFFED0B">
 				<Slider.Template>
@@ -629,7 +629,8 @@ namespace
 						</Grid>
 					</ControlTemplate>
 				</Slider.Template>
-			</Slider>)").as<Slider>();
+			</Slider>)";
+		auto slider = Markup::XamlReader::Load(sliderTemplate).as<Slider>();
 		root.Children().Append(slider);
 		auto action = Markup::XamlReader::Load(LR"(
 			<Button xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -669,6 +670,9 @@ namespace
 		CHECK(color(presenter.Background()) == color(accent));
 		CHECK(track.Fill() == accent && thumb.Fill() == accent);
 		root.Name(L"ControlCenterRegion");
+		for (auto host : { Host::Shell, Host::ShellExperience })
+			CHECK(Match(host, L"ControlCenter.PaginatedToggleButton", L"SplitL2Button") == Surface::Highlight);
+		CHECK(Match(Host::Explorer, L"ControlCenter.PaginatedToggleButton", L"ToggleButton") == Surface::None);
 		auto primaryFace = FindDescendantByName(action, L"ContentPresenter").as<ContentPresenter>();
 		WatchHighlight(primaryFace, Host::Search);
 		WatchHighlight(progress, Host::Start);
@@ -706,13 +710,77 @@ namespace
 				slider.IsEnabled(true);
 				PumpUI();
 			}
+
+			// A paginated tile can drive the arrow's checked appearance via
+			// visual states without changing its independent IsChecked value.
+			button.IsChecked(false);
+			PumpUI();
+			CHECK(VisualStateManager::GoToState(button, L"Checked", false));
+			PumpUI();
+			CHECK(!button.IsChecked().Value());
+			CHECK(color(presenter.Background()).A == 0x44);
+			CHECK(color(presenter.Foreground()) == Colors::White());
+			CHECK(VisualStateManager::GoToState(button, L"Unchecked", false));
+			PumpUI();
+			CHECK(presenter.Background() == native);
+			button.IsChecked(true);
+			PumpUI();
+
+			// Simulate the switch between the main grid and the audio page
+			// with a queued update, then reuse the same control outside Win+A.
+			Grid audio;
+			audio.Name(L"L2Frame");
+			for (int pass = 0; pass < 3; ++pass)
+			{
+				slider.IsEnabled(false);
+				root.Children().RemoveAt(1);
+				PumpUI();
+				CHECK(!slider.IsLoaded());
+				slider.IsEnabled(true);
+				audio.Children().Append(slider);
+				root.Children().Append(audio);
+				PumpUI();
+				CHECK(slider.IsLoaded() && color(track.Fill()).A == 0xCA);
+				slider.Value(45 + pass);
+				CHECK(slider.Value() == 45 + pass);
+				audio.Children().Clear();
+				root.Children().RemoveAtEnd();
+				PumpUI();
+				root.Children().InsertAt(1, slider);
+				PumpUI();
+				CHECK(color(track.Fill()).A == 0xCA && color(thumb.Fill()).A == 0xE0);
+			}
+
+			// An unloaded template must not be kept alive by its overlay.
+			weak_ref<FrameworkElement> discarded;
+			{
+				auto temporary = Markup::XamlReader::Load(sliderTemplate).as<Slider>();
+				root.Children().Append(temporary);
+				PumpUI();
+				auto rect = FindDescendantByName(temporary, L"HorizontalDecreaseRect");
+				discarded = make_weak(rect);
+				WatchHighlight(rect);
+				PumpUI();
+				CHECK(color(rect.as<Shapes::Shape>().Fill()).A == 0xCA);
+				root.Children().RemoveAtEnd();
+			}
+			PumpUI();
+			CHECK(!discarded.get());
+
+			root.Children().RemoveAt(0);
+			PumpUI();
+			Grid other;
+			source.Content(other);
+			other.Children().Append(button);
+			PumpUI();
+			CHECK(color(presenter.Background()) == color(accent));
 		}
 		else CHECK(color(presenter.Background()) == color(accent) && track.Fill() == accent);
 		source.Content(nullptr);
 		PumpUI();
 		source.Close();
 		DestroyWindow(window);
-		puts("PASS Quick Settings checked and unchecked buttons, slider layers, theme and scope");
+		puts("PASS Quick Settings split states, slider layers, audio page navigation, theme and scope");
 	}
 
 	void CheckToasts()

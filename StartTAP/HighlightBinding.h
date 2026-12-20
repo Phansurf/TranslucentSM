@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <utility>
 
 // Compiled once per XAML runtime. Each translation unit supplies the XAML
 // namespace and the dispatcher for that host. Never cross the two ABIs.
@@ -112,6 +113,14 @@ namespace
 		}
 	}
 
+	bool QuickTile(Host host, Control const& control)
+	{
+		if (!control || (host != Host::Shell && host != Host::ShellExperience)) return false;
+		const auto name = control.Name();
+		return name == L"ToggleButton" || name == L"SplitL2Button" ||
+			get_class_name(control) == L"ControlCenter.PaginatedToggleButton";
+	}
+
 	Control HighlightOwner(FrameworkElement const& part, Host host)
 	{
 		const auto name = part.Name();
@@ -145,11 +154,13 @@ namespace
 				{
 					// The Win+N bell wraps its presenter in a template Grid.
 					if (node.try_as<Grid>() || node.try_as<Border>()) continue;
-					auto button = node.try_as<ButtonBase>();
-					if (!button) return nullptr;
-					if (!button.try_as<ToggleButton>() && button.Name() != L"ToggleButton" &&
-						button.Name() != L"SplitL2Button" && !NativeAccent(part.GetAnimationBaseValue(
+					auto button = node.try_as<Control>();
+					if (!QuickTile(host, button))
+					{
+						if (!button.try_as<ButtonBase>()) return nullptr;
+						if (!button.try_as<ToggleButton>() && !NativeAccent(part.GetAnimationBaseValue(
 							ContentPresenter::BackgroundProperty()).try_as<Brush>())) return nullptr;
+					}
 					owner = button;
 				}
 				else if (name == L"SwitchCurtain") owner = node.try_as<ToggleSwitch>();
@@ -196,6 +207,7 @@ namespace
 		DependencyProperty stateProperty{ nullptr };
 		bool queued = false;
 		bool detached = false;
+		bool selectedByState = false;
 		DispatcherTimer linkTimer{ nullptr };
 		bool verified = false;
 
@@ -233,8 +245,9 @@ namespace
 
 		void Clear()
 		{
-			if (overlay) overlay.Stop();
-			overlay = nullptr;
+			selectedByState = false;
+			auto previous = std::exchange(overlay, nullptr);
+			if (previous) previous.Stop();
 		}
 
 		// A card can replace its inline collection without replacing the
@@ -275,8 +288,13 @@ namespace
 		void Refresh()
 		{
 			auto part = target.get();
+			// A queued update can race page navigation. Never call Stop on a
+			// storyboard whose target is leaving the XAML tree.
+			// IsLoaded can be false on a visible template child even when the
+			// owner is loaded. Use the explicit Unloaded/Loaded lifetime here.
+			if (!part || detached) return;
 			auto owner = control.get();
-			if (!part || detached || !owner || !owner.IsEnabled() ||
+			if (!owner || !owner.IsEnabled() ||
 				accessibility.HighContrast() || HighlightOwner(part, host) != owner)
 				return Clear();
 
@@ -289,6 +307,7 @@ namespace
 			// Only replace the relevant brushes. In particular, the calendar
 			// draws today's circle itself and lists draw their own selection bar.
 			Storyboard story;
+			bool byState = false;
 			auto paint = [&](const wchar_t* property, Color color) { Paint(story, part, property, color); };
 			if (part.try_as<CalendarView>())
 			{
@@ -320,24 +339,44 @@ namespace
 			{
 				const auto toggle = owner.try_as<ToggleButton>();
 				const auto checked = toggle ? toggle.IsChecked() : nullptr;
+				const bool tilePart = QuickTile(host, owner);
 				bool selected = checked && checked.Value();
-				bool over = false, down = false;
+				bool checkedState = false, over = false, down = false;
 				for (auto group : VisualStateManager::GetVisualStateGroups(part))
 				{
 					if (auto state = group.CurrentState())
 					{
 						const auto current = state.Name();
 						const std::wstring_view name = current;
-						// The visual state can lag behind IsChecked during a transition.
-						if (!toggle && name.find(L"Checked") == 0) selected = true;
+						if (name.find(L"Checked") == 0) checkedState = true;
 						if (name.find(L"PointerOver") != name.npos) over = true;
 						if (name.find(L"Pressed") != name.npos) down = true;
 					}
 				}
-				if (!selected && (toggle || !NativeAccent(part.GetAnimationBaseValue(
-					ContentPresenter::BackgroundProperty()).try_as<Brush>()))) return Clear();
+				if (!selected && (tilePart || !toggle))
+				{
+					// A split arrow may follow the primary button via a visual
+					// state alone. The base brush excludes the state's animation.
+					// Don't mistake a stale Checked state after IsChecked falls
+					// for a new selection, or our own overlay for a native fill.
+					if (tilePart && checkedState)
+						selected = overlay ? selectedByState : presenter.Background() != owner.Background();
+					else if (!toggle)
+						selected = checkedState || NativeAccent(part.GetAnimationBaseValue(
+							ContentPresenter::BackgroundProperty()).try_as<Brush>());
+				}
+				if (tilePart && tsmlog::Enabled())
+				{
+					static std::atomic<unsigned> traced{ 0 };
+					if (traced.fetch_add(1) < 50)
+						TSMLOG(L"Quick tile split=%d checked=%d selected=%d hover=%d pressed=%d",
+							owner.Name() == L"SplitL2Button", checked && checked.Value(), selected, over, down);
+				}
+				if (!selected) return Clear();
 				const auto fill = down ? pressed : over ? hover : tile;
-				if (overlay && Matches(presenter.Background(), fill) && Matches(presenter.Foreground(), ink)) return;
+				byState = tilePart && !(checked && checked.Value());
+				if (overlay && byState == selectedByState &&
+					Matches(presenter.Background(), fill) && Matches(presenter.Foreground(), ink)) return;
 				paint(L"Background", fill);
 				paint(L"Foreground", ink);
 			}
@@ -381,6 +420,7 @@ namespace
 			}
 
 			Clear();
+			selectedByState = byState;
 			overlay = story;
 			overlay.Begin();
 			overlay.SkipToFill();
@@ -437,16 +477,18 @@ namespace
 		if (host == Host::Widgets && CardButtonLabel(part)) binding->WatchCardInk();
 		part.ActualThemeChanged(changed);
 		part.Loaded([binding](auto const& sender, auto const&) noexcept {
-			if (!binding->detached) return;
 			try
 			{
-				if (auto parent = HighlightOwner(sender.template as<FrameworkElement>(), binding->host))
+				if (binding->detached)
 				{
-					binding->Observe(parent);
+					if (auto parent = HighlightOwner(sender.template as<FrameworkElement>(), binding->host))
+						binding->Observe(parent);
 					binding->detached = false;
-					if (binding->linkTimer) binding->linkTimer.Start();
-					binding->Schedule();
+					if (binding->linkTimer && binding->control.get()) binding->linkTimer.Start();
 				}
+				// A recycled part outside the original panel needs its native
+				// brush restored too. Refresh only once it is attached again.
+				binding->Schedule();
 			}
 			catch (...) { TSMLOG(L"Highlight reload failed hr=0x%08X", winrt::to_hresult().value); }
 		});
@@ -454,7 +496,9 @@ namespace
 			binding->detached = true;
 			try { if (binding->linkTimer) binding->linkTimer.Stop(); } catch (...) {}
 			try { binding->Disconnect(); } catch (...) {}
-			try { binding->Clear(); } catch (...) {}
+			// Stopping a storyboard here re-enters XAML while ShellHost tears
+			// down the audio page. Let discarded parts release their overlay
+			// naturally and reconcile surviving parts after Loaded instead.
 		});
 		// A desktop WinUI island may not have a CoreWindow for this optional
 		// notification. The initial and ActualThemeChanged checks still apply.

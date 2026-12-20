@@ -80,6 +80,7 @@ namespace tsm
 			break;
 		case Host::ShellExperience:
 		case Host::Shell:
+			if (type == L"ControlCenter.PaginatedToggleButton") return Surface::Highlight;
 			if (border && (name == L"ToastBackgroundBorder" || name == L"ToastBackgroundBorder2"))
 				return Surface::Toast;
 			if (grid && name == L"NotificationCenterGrid") return Surface::Notifications;
