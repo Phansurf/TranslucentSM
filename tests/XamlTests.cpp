@@ -120,6 +120,16 @@ namespace
 			CHECK(std::abs(first.Opacity() - 1.0) < 0.0001);
 			CHECK(panel.Opacity() == 1.0 && initial.Opacity() == 1.0);
 			CHECK(initial.AlwaysUseFallback() && !first.as<AcrylicBrush>().AlwaysUseFallback());
+			if (surface == Surface::Overflow || surface == Surface::InputCandidate)
+			{
+				// An in-place shell tint reset doesn't raise BackgroundChanged.
+				first.as<AcrylicBrush>().TintOpacity(0.85);
+				WatchBackground(panel, surface);
+				auto repaired = panel.Background().as<AcrylicBrush>();
+				CHECK(repaired.TintOpacity() == 0 && repaired != first);
+				WatchBackground(panel, surface);
+				CHECK(panel.Background() == repaired);
+			}
 			CHECK(Write(Tint, 22) && Write(Luminosity, 74));
 			PumpUI();
 			auto updated = panel.Background().as<AcrylicBrush>();
@@ -227,16 +237,27 @@ namespace
 		const DWORD pid = GetCurrentProcessId();
 		using Status = ExplorerSignals::Status;
 		CHECK(ExplorerSignals::Check(pid) == Status::Legacy);
+		CHECK(!ExplorerSignals::RequestRefresh(pid));
 		{
 			ExplorerSignals signals(pid);
 			CHECK(ExplorerSignals::Check(pid) == Status::Pending);
 			signals.Complete(E_UNEXPECTED);
-			CHECK(ExplorerSignals::Check(pid) == Status::Pending);
+			CHECK(ExplorerSignals::Check(pid) == Status::Failed);
 			CHECK(WaitForSingleObject(signals.failed, 0) == WAIT_OBJECT_0);
+			CHECK(!ExplorerSignals::RequestRefresh(pid));
+			ExplorerSignals resident(pid, true);
+			CHECK(ExplorerSignals::RequestRefresh(pid) && ExplorerSignals::RequestRefresh(pid));
+			CHECK(WaitForSingleObject(resident.refresh, 0) == WAIT_OBJECT_0);
+			CHECK(WaitForSingleObject(resident.refresh, 0) == WAIT_TIMEOUT);
+			resident.Begin();
+			CHECK(ExplorerSignals::Check(pid) == Status::Pending);
 			signals.Complete(S_OK);
 			CHECK(ExplorerSignals::Check(pid) == Status::Ready);
 			CHECK(WaitForSingleObject(signals.failed, 0) == WAIT_TIMEOUT);
+			resident.Begin();
+			CHECK(ExplorerSignals::Check(pid) == Status::Pending);
 		}
+		CHECK(!ExplorerSignals::RequestRefresh(pid));
 		CHECK(ExplorerSignals::Check(pid) == Status::Legacy);
 
 		unsigned attempts = 0, changes = 0, revocations = 0;
@@ -268,6 +289,87 @@ namespace
 		CHECK(RegisterWatcher(partial, [] { return E_FAIL; }, activity, wait) == E_UNEXPECTED);
 		CHECK(attempts == 1);
 		puts("PASS Explorer readiness, delayed registration, partial replay and cancellation");
+	}
+
+	void CheckExplorerReplay()
+	{
+		CHECK(TaskbarStartupDelay(0, 0) == 4000);
+		CHECK(TaskbarStartupDelay(10000, 10510000) == 2950);
+		CHECK(TaskbarStartupDelay(0, 40000000) == 0);
+		CHECK(TaskbarStartupDelay(10000, 0) == 0);
+		using Wake = ExplorerWake;
+		ExplorerActivity events{};
+		unsigned attempts = 0, revokes = 0;
+		HRESULT latest = E_PENDING;
+		auto activity = [&] { return events; };
+		auto report = [&](HRESULT hr) { latest = hr; };
+		auto revoke = [&] { ++revokes; return S_OK; };
+		// A partial startup replay, unrelated activity, an apparently
+		// successful but empty replay, a real tray and a manual relaunch.
+		WatchExplorer([&] {
+			CHECK(attempts == revokes);
+			++attempts;
+			++events.callbacks;
+			if (attempts >= 3) ++events.panels;
+			return attempts == 1 ? E_UNEXPECTED : S_OK;
+		}, revoke, activity, [&](DWORD delay) {
+			if (attempts == 1)
+			{
+				CHECK(latest == E_UNEXPECTED && delay == 500);
+				++events.callbacks;
+				return Wake::Timeout;
+			}
+			CHECK(latest == S_OK);
+			if (attempts == 2)
+			{
+				CHECK(delay == 5000);
+				return Wake::Timeout;
+			}
+			CHECK(delay == INFINITE);
+			return attempts == 3 ? Wake::Refresh : Wake::Stop;
+		}, report);
+		CHECK(attempts == 4 && revokes == 3);
+
+		// Late activity from the actual switcher proves a partial
+		// subscription is live. Leave that callback alone until asked.
+		events = {};
+		attempts = revokes = 0;
+		WatchExplorer([&] { ++attempts; return E_UNEXPECTED; }, revoke, activity, [&](DWORD delay) {
+			if (delay == INFINITE) return Wake::Stop;
+			CHECK(attempts == 1);
+			++events.callbacks;
+			++events.panels;
+			return Wake::Timeout;
+		}, report);
+		CHECK(latest == S_OK && attempts == 1 && revokes == 0);
+
+		// A failure outside the original transient list must be recoverable.
+		// Stop automatic empty replays for shells that create both panels lazily.
+		events = {};
+		attempts = revokes = 0;
+		WatchExplorer([&] { return ++attempts == 1 ? E_FAIL : S_OK; }, revoke, activity, [&](DWORD delay) {
+			CHECK(attempts <= 4);
+			if (attempts == 1) return Wake::Refresh;
+			return delay == INFINITE ? Wake::Stop : Wake::Timeout;
+		}, report);
+		CHECK(attempts == 4 && revokes == 2 && latest == S_OK);
+
+		// Don't keep trying a permission failure in the background.
+		attempts = 0;
+		WatchExplorer([&] { return ++attempts == 1 ? E_ACCESSDENIED : S_OK; }, revoke, activity,
+			[&](DWORD delay) {
+				if (attempts == 2) return Wake::Stop;
+				CHECK(delay == INFINITE);
+				return Wake::Refresh;
+			}, report);
+		CHECK(attempts == 2 && latest == S_OK);
+
+		// A failed revoke must never create a second subscription.
+		attempts = revokes = 0;
+		WatchExplorer([&] { ++attempts; return S_OK; }, [&] { ++revokes; return E_FAIL; },
+			activity, [&](DWORD) { return revokes ? Wake::Stop : Wake::Refresh; }, report);
+		CHECK(attempts == 1 && revokes == 1 && latest == E_FAIL);
+		puts("PASS Explorer startup, relevant activity, bounded empty replay and relaunch repair");
 	}
 
 	void CheckRecovery()
@@ -337,10 +439,34 @@ namespace
 		session.Refresh(2300, true, find, apply);
 		session.Refresh(5000, false, find, apply);
 		CHECK(attempts == 3 && lookups == registered + 1);
+		// The new taskbar can take ownership before the old process exits.
+		DesktopSession taskbar;
+		DWORD ownerPid = current, appliedPid = 0;
+		unsigned registrations = 0;
+		auto ownerOfTray = [&] { return ownerPid; };
+		auto attach = [&](DWORD pid) { ++registrations; appliedPid = pid; return true; };
+		taskbar.Refresh(0, false, ownerOfTray, attach, true);
+		CHECK(appliedPid == child.dwProcessId && registrations == 1);
+		ownerPid = GetCurrentProcessId();
+		taskbar.Refresh(650, false, ownerOfTray, attach, true);
+		CHECK(appliedPid == ownerPid && registrations == 2);
+		taskbar.Refresh(1300, false, ownerOfTray, attach, true);
+		CHECK(registrations == 2);
+		// Exercise the actual cross-process wakeup, first while failed
+		// and then while ready. No events belong to the real Explorer.
+		{
+			ExplorerSignals client(child.dwProcessId);
+			CHECK(WaitForSingleObject(client.failed, 5000) == WAIT_OBJECT_0);
+			CHECK(ExplorerSignals::RequestRefresh(child.dwProcessId));
+			CHECK(WaitForSingleObject(client.ready, 5000) == WAIT_OBJECT_0);
+			CHECK(ExplorerSignals::RequestRefresh(child.dwProcessId));
+			CHECK(WaitForSingleObject(client.failed, 5000) == WAIT_OBJECT_0);
+		}
 		CHECK(SetEvent(signal));
 		CHECK(WaitForSingleObject(child.hProcess, 10000) == WAIT_OBJECT_0);
 		DWORD code = 1;
 		CHECK(GetExitCodeProcess(child.hProcess, &code) && !code);
+		CHECK(!ExplorerSignals::RequestRefresh(child.dwProcessId));
 		CloseHandle(child.hProcess);
 		CloseHandle(signal);
 		current = GetCurrentProcessId();
@@ -1134,9 +1260,16 @@ int wmain(int argc, wchar_t** argv)
 	{
 		HANDLE signal = OpenEventW(SYNCHRONIZE, FALSE, argv[2]);
 		if (!signal) return 1;
-		const auto result = WaitForSingleObject(signal, 15000);
+		ExplorerSignals resident(GetCurrentProcessId(), true);
+		resident.Complete(E_UNEXPECTED);
+		if (resident.Wait(signal, 15000) != ExplorerWake::Refresh) return 2;
+		resident.Begin();
+		resident.Complete(S_OK);
+		if (resident.Wait(signal, 15000) != ExplorerWake::Refresh) return 3;
+		resident.Complete(E_FAIL);
+		const auto result = resident.Wait(signal, 15000);
 		CloseHandle(signal);
-		return result == WAIT_OBJECT_0 ? 0 : 1;
+		return result == ExplorerWake::Stop ? 0 : 4;
 	}
 	try
 	{
@@ -1144,6 +1277,7 @@ int wmain(int argc, wchar_t** argv)
 		auto manager = Windows::UI::Xaml::Hosting::WindowsXamlManager::InitializeForCurrentThread();
 		CheckLauncher();
 		CheckWatcher();
+		CheckExplorerReplay();
 		CheckRecovery();
 		CheckPanels();
 		CheckHighlights();

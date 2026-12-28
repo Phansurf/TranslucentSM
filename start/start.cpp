@@ -196,7 +196,7 @@ namespace
 		return pid;
 	}
 
-	bool ApplyExplorer(const wchar_t* path, DWORD expectedPid = 0, HANDLE stop = nullptr)
+	bool ApplyExplorer(const wchar_t* path, DWORD expectedPid = 0, HANDLE stop = nullptr, bool refresh = true)
 	{
 		const HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
 		DWORD pid = 0;
@@ -211,11 +211,14 @@ namespace
 		if (state == StylePresence::Loaded)
 		{
 			const auto status = ExplorerSignals::Check(pid);
-			TSMLOG(L"Explorer (%lu) loaded watcher: %s", pid,
+			const bool requested = refresh && ExplorerSignals::RequestRefresh(pid);
+			TSMLOG(L"Explorer (%lu) loaded watcher: %s%s", pid,
 				status == ExplorerSignals::Status::Ready ? L"ready" :
-				status == ExplorerSignals::Status::Legacy ? L"legacy (no status)" : L"pending");
+				status == ExplorerSignals::Status::Legacy ? L"legacy (no status)" :
+				status == ExplorerSignals::Status::Failed ? L"failed" : L"pending",
+				requested ? L", requested replay" : L"");
 			// The resident DLL owns recovery. Never install a second hook.
-			return status != ExplorerSignals::Status::Pending;
+			return status == ExplorerSignals::Status::Ready || status == ExplorerSignals::Status::Legacy;
 		}
 
 		HMODULE dll = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -293,6 +296,7 @@ namespace
 	{
 		DesktopSession primary, search;
 		unsigned seen = 0;
+		bool firstCheck = true;
 		do
 		{
 			const unsigned current = revision.load();
@@ -301,7 +305,11 @@ namespace
 			if (taskbar)
 			{
 				primary.Refresh(GetTickCount64(), requested, TaskbarPid,
-					[&](DWORD pid) { return ApplyExplorer(path, pid, stop); }, true);
+					[&](DWORD pid) {
+						const bool refresh = firstCheck || requested;
+						firstCheck = false;
+						return ApplyExplorer(path, pid, stop, refresh);
+					}, true);
 			}
 			else
 			{

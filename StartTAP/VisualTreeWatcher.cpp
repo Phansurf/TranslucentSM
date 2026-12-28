@@ -208,7 +208,15 @@ void tsm::WatchBackground(FrameworkElement const& element, Surface surface)
 	auto property = BackgroundProperty(element);
 	if (!property) return;
 	const auto marker = box_value(L"TranslucentSM.BackgroundBinding");
-	if (element.Resources().HasKey(marker)) return;
+	if (element.Resources().HasKey(marker))
+	{
+		// A diagnostics replay can revisit a bound element whose brush was
+		// modified in place. Recheck it without adding more event handlers.
+		if (surface == Surface::Overflow || surface == Surface::OverflowContainer ||
+			surface == Surface::InputCandidate)
+			ApplyBackground(element, surface, TintSettings::ReadCurrent());
+		return;
+	}
 
 	auto binding = std::make_shared<BackgroundBinding>(element, surface);
 	binding->ObserveSettings(element.Dispatcher());
@@ -273,33 +281,53 @@ VisualTreeWatcher::VisualTreeWatcher(winrt::com_ptr<IUnknown> const& site)
 	TSMLOG(L"watcher created host=%d", static_cast<int>(m_host));
 }
 
-void VisualTreeWatcher::AdviseVisualTreeChange(void (*completed)(HRESULT))
+void VisualTreeWatcher::AdviseVisualTreeChange(tsm::ExplorerSignals* explorer)
 {
 	// Advise can synchronously replay the tree. Keep this watcher alive during
 	// registration without a permanent self-reference or a thread in its ctor.
-	std::thread([watcher = get_strong(), completed]() mutable {
+	std::thread([watcher = get_strong(), explorer]() mutable {
 		const HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 		HRESULT hr = init;
 		try
 		{
 			winrt::check_hresult(init);
 			const auto service = watcher->m_XamlDiagnostics.as<IVisualTreeService3>();
-			hr = tsm::RegisterWatcher([&]() -> HRESULT {
+			auto subscribe = [&]() -> HRESULT {
 				if (watcher->m_cancelled.load()) return E_ABORT;
+				if (explorer) explorer->Begin();
 				watcher->m_replaying = true;
 				const auto status = service->AdviseVisualTreeChange(watcher.get());
 				watcher->m_replaying = false;
 				if (FAILED(status)) TSMLOG(L"XAML subscription hr=0x%08X", status);
 				return status;
-			}, [&] { return service->UnadviseVisualTreeChange(watcher.get()); },
-			[&] { return watcher->m_activity.load(); },
-			[&](DWORD delay) {
-				return watcher->m_stop && WaitForSingleObject(watcher->m_stop.get(), delay) == WAIT_TIMEOUT;
-			});
+			};
+			auto revoke = [&] { return service->UnadviseVisualTreeChange(watcher.get()); };
+			auto activity = [&] { return watcher->m_activity.load(); };
+			if (explorer && explorer->refresh && watcher->m_stop)
+			{
+				tsm::WatchExplorer(subscribe, revoke, [&] {
+					return ExplorerActivity{ activity(), watcher->m_panelActivity.load() };
+				}, [&](DWORD delay) {
+					const auto reason = explorer->Wait(watcher->m_stop.get(), delay);
+					if (reason == ExplorerWake::Refresh) TSMLOG(L"Explorer replay requested");
+					return reason;
+				}, [&](HRESULT status) {
+					if (watcher->m_cancelled.load()) return;
+					TSMLOG(L"Explorer watcher hr=0x%08X panel events=%u", status, watcher->m_panelActivity.load());
+					explorer->Complete(status);
+				});
+				hr = E_ABORT;
+			}
+			else
+			{
+				hr = tsm::RegisterWatcher(subscribe, revoke, activity, [&](DWORD delay) {
+					return watcher->m_stop && WaitForSingleObject(watcher->m_stop.get(), delay) == WAIT_TIMEOUT;
+				});
+			}
 		}
 		catch (...) { hr = winrt::to_hresult().value; }
 		TSMLOG(L"watcher AdviseVisualTreeChange hr=0x%08X", hr);
-		if (completed && !watcher->m_cancelled.load()) completed(hr);
+		if (explorer && !watcher->m_cancelled.load()) explorer->Complete(hr);
 		watcher = nullptr;
 		if (SUCCEEDED(init)) CoUninitialize();
 	}).detach();
@@ -345,6 +373,8 @@ HRESULT VisualTreeWatcher::OnVisualTreeChange(ParentChildRelation relation, Visu
 			try { if (target) LogElementProperties(target); } catch (...) {}
 		}
 		if (!target) return S_OK;
+		if (m_host == Host::Explorer && (surface == Surface::Overflow || surface == Surface::InputRoot))
+			m_panelActivity.fetch_add(1, std::memory_order_relaxed);
 
 		// Initial diagnostics can arrive before templates, ancestors and theme
 		// brushes exist. A one-shot Loaded handler also covers lazy flyouts.

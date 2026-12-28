@@ -6,19 +6,28 @@
 namespace
 {
 	HMODULE module = nullptr;
-	enum class State { Idle, Starting, Ready };
-	std::atomic<State> explorerState{ State::Idle };
+	std::atomic<bool> explorerStarted{ false };
 
 	tsm::ExplorerSignals& Signals()
 	{
-		static tsm::ExplorerSignals events(GetCurrentProcessId());
+		static tsm::ExplorerSignals events(GetCurrentProcessId(), true);
 		return events;
 	}
 
-	void ExplorerCompleted(HRESULT hr)
+	void WaitForTaskbarStartup()
 	{
-		explorerState.store(SUCCEEDED(hr) ? State::Ready : State::Idle);
-		Signals().Complete(hr);
+		FILETIME created{}, exited{}, kernel{}, user{}, now{};
+		if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) return;
+		GetSystemTimeAsFileTime(&now);
+		auto ticks = [](FILETIME time) {
+			return (static_cast<ULONGLONG>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+		};
+		const auto delay = tsm::TaskbarStartupDelay(ticks(created), ticks(now));
+		if (delay)
+		{
+			TSMLOG(L"Waiting %lu ms for Explorer startup", delay);
+			Sleep(delay);
+		}
 	}
 
 	HRESULT InitializeExplorer()
@@ -51,8 +60,7 @@ namespace
 			if (SUCCEEDED(status)) TSMLOG(L"Explorer XAML connection=%u attempts=%u", number, attempts);
 			return status;
 		}, [](DWORD delay) {
-			Sleep(delay);
-			return explorerState.load() == State::Starting;
+			return WaitForSingleObject(Signals().refresh, delay) != WAIT_FAILED;
 		});
 		if (xaml) FreeLibrary(xaml);
 		if (FAILED(hr)) TSMLOG(L"Explorer XAML unavailable attempts=%u hr=0x%08X", attempts, hr);
@@ -62,15 +70,23 @@ namespace
 	DWORD WINAPI StartExplorer(void* reference)
 	{
 		TSMLOG_INIT(nullptr);
-		Signals();
-		HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-		if (SUCCEEDED(hr))
+		auto& signals = Signals();
+		WaitForTaskbarStartup();
+		HRESULT hr;
+		do
 		{
-			hr = InitializeExplorer();
-			CoUninitialize();
-		}
-		// Success is reported by the watcher only after registration completes.
-		if (FAILED(hr)) ExplorerCompleted(hr);
+			signals.Begin();
+			hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+			if (SUCCEEDED(hr))
+			{
+				hr = InitializeExplorer();
+				CoUninitialize();
+			}
+			// Once connected, only the resident watcher consumes refreshes.
+			if (SUCCEEDED(hr)) break;
+			signals.Complete(hr);
+		} while (signals.refresh && WaitForSingleObject(signals.refresh,
+			tsm::NeedsManualRefresh(hr) ? INFINITE : 10000) != WAIT_FAILED);
 		FreeLibraryAndExitThread(static_cast<HMODULE>(reference), FAILED(hr) ? 1 : 0);
 	}
 }
@@ -79,8 +95,7 @@ LRESULT CALLBACK CallWndProc(int code, WPARAM wParam, LPARAM lParam)
 {
 	if (code >= 0)
 	{
-		State expected = State::Idle;
-		if (explorerState.compare_exchange_strong(expected, State::Starting))
+		if (!explorerStarted.exchange(true))
 		{
 			// A timeout in the launcher can remove the hook while the worker is
 			// still running. Hold one module reference until the worker exits.
@@ -93,12 +108,11 @@ LRESULT CALLBACK CallWndProc(int code, WPARAM wParam, LPARAM lParam)
 				else
 				{
 					FreeLibrary(reference);
-					ExplorerCompleted(E_FAIL);
+					Signals().Complete(E_FAIL);
 				}
 			}
-			else ExplorerCompleted(E_FAIL);
+			else Signals().Complete(E_FAIL);
 		}
-		else if (expected == State::Ready) ExplorerCompleted(S_OK);
 	}
 	return CallNextHookEx(nullptr, code, wParam, lParam);
 }
@@ -111,17 +125,20 @@ BOOL APIENTRY DllMain(HMODULE instance, DWORD reason, LPVOID)
 
 struct StartTAP : winrt::implements<StartTAP, IObjectWithSite>
 {
+    // Do not cancel on TAP destruction: the Explorer watcher owns its async lifetime.
+
 	HRESULT STDMETHODCALLTYPE SetSite(IUnknown* newSite) noexcept override
 	{
 		try
 		{
 			if (newSite == site.get()) return S_OK;
+			if (watcher) TSMLOG(L"SetSite cancelling watcher (newSite=%s)", newSite ? L"present" : L"null");
 			if (watcher) watcher->CancelRegistration();
 			watcher = nullptr;
 			site.copy_from(newSite);
 			if (!site) return S_OK;
 			watcher = winrt::make_self<VisualTreeWatcher>(site);
-			watcher->AdviseVisualTreeChange(explorerState.load() == State::Starting ? ExplorerCompleted : nullptr);
+			watcher->AdviseVisualTreeChange(explorerStarted.load() ? &Signals() : nullptr);
 			return S_OK;
 		}
 		catch (...)

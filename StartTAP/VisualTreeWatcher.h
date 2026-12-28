@@ -5,6 +5,7 @@
 
 namespace tsm
 {
+	struct ExplorerSignals;
 	bool ApplyBackground(FrameworkElement const& element, Surface surface, TintSettings settings);
 	void WatchBackground(FrameworkElement const& element, Surface surface);
 }
@@ -12,7 +13,7 @@ namespace tsm
 struct VisualTreeWatcher : winrt::implements<VisualTreeWatcher, IVisualTreeServiceCallback2, winrt::non_agile>
 {
 	explicit VisualTreeWatcher(winrt::com_ptr<IUnknown> const& site);
-	void AdviseVisualTreeChange(void (*completed)(HRESULT));
+	void AdviseVisualTreeChange(tsm::ExplorerSignals* explorer);
 
 	void CancelRegistration() noexcept
 	{
@@ -25,6 +26,7 @@ private:
 	std::atomic<bool> m_cancelled{ false };
 	std::atomic<bool> m_replaying{ false };
 	std::atomic<unsigned> m_activity{ 0 };
+	std::atomic<unsigned> m_panelActivity{ 0 };
 	HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) noexcept override;
 	HRESULT STDMETHODCALLTYPE OnElementStateChanged(InstanceHandle element, VisualElementState elementState, LPCWSTR context) noexcept override;
 	FrameworkElement FromHandle(InstanceHandle handle) const;

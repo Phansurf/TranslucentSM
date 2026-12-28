@@ -113,8 +113,11 @@ namespace tsm
 			{
 				// A diagnostics call can succeed before a DLL is loaded. A live
 				// process alone is insufficient evidence of a working style.
+				// Folder windows can keep the old Explorer alive after the
+				// taskbar moves to a new process. Its HWND owner takes priority.
 				if (WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
-					!requested && now < state.verifyAfter) return;
+					!requested && now < state.verifyAfter &&
+					(!taskbar || find() == state.activePid)) return;
 				CloseHandle(process);
 				process = nullptr;
 				state = {};
